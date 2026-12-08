@@ -30,3 +30,7 @@ TOOLCHAIN
 }
 export PKG_CONFIG_SYSROOT_DIR=$sysroot
 export PKG_CONFIG_LIBDIR=$sysroot/usr/lib/pkgconfig:$sysroot/usr/share/pkgconfig
+
+# llvm-mingw for the Windows parts (ARM64EC, WOW64), fetched pinned by
+# tools/llvm-mingw.
+llvm_mingw=$("$(dirname "${BASH_SOURCE[0]}")/tools/llvm-mingw")

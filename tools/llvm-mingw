@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Fetch the llvm-mingw toolchain the Windows parts build with (ARM64EC and
+# WOW64 DLLs), pinned and checked, into $DENIAL_GAMING_CACHE/llvm-mingw.
+# Prints its path. Arch's and CachyOS's packages lack the ARM64EC runtimes.
+set -euo pipefail
+release=20261202
+file=llvm-mingw-$release-ucrt-ubuntu-22.04-x86_64.tar.xz
+sha256=a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b
+cache=${DENIAL_GAMING_CACHE:-$HOME/.cache/denial-gaming}
+dir=$cache/llvm-mingw
+if [ "$(cat "$dir/.release" 2>/dev/null)" != "$release" ]; then
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL -o "$tmp/$file" "https://github.com/mstorsjo/llvm-mingw/releases/download/$release/$file"
+  echo "$sha256  $tmp/$file" | sha256sum -c --quiet
+  rm -rf "$dir" && mkdir -p "$dir"
+  tar -xJf "$tmp/$file" -C "$dir" --strip-components=1
+  echo "$release" > "$dir/.release"
+fi >&2
+echo "$dir"

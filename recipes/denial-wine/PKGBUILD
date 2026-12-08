@@ -1,0 +1,85 @@
+# Wine for aarch64 Linux, with ARM64EC: Wine runs as aarch64 code, and only
+# the x86 code of a Windows program goes through FEX (denial-fex-wine).
+# Build: tools/pack denial-wine
+#
+# Windows architectures, built with llvm-mingw (tools/llvm-mingw): arm64ec
+# and aarch64 for 64-bit programs. i386, for 32-bit ones under WOW64, comes
+# in a later build.
+# The Linux side cross-builds with clang against cross.sh's Arch Linux ARM
+# root, using a native build of Wine's own tools (winebuild, widl, wrc).
+# ccache keeps rebuilds short.
+#
+# The default registry names FEX's DLLs as the emulators: Wine's loader reads
+# HKLM\Software\Microsoft\Wow64\amd64 (ARM64EC) and \x86 (WOW64).
+pkgname=denial-wine
+_ver=12.0-rc1
+pkgver=${_ver/-/.}
+pkgrel=1
+pkgdesc="Wine for aarch64 Linux, running x86 Windows programs through FEX"
+url="https://www.winehq.org/"
+arch=(aarch64)
+license=(LGPL-2.1-or-later)
+depends=(denial-fex-wine glibc freetype2 fontconfig libx11 libxext libxrandr
+         libxi libxcursor libxinerama libxcomposite libxfixes libxkbcommon
+         wayland vulkan-icd-loader gnutls alsa-lib libpulse dbus sdl2
+         libunwind)
+makedepends=(clang lld llvm ccache flex bison perl)
+provides=(wine)
+conflicts=(wine)
+options=(!strip !debug !lto staticlibs)
+source=("https://dl.winehq.org/wine/source/12.0/wine-$_ver.tar.xz")
+sha256sums=(SKIP)
+. "$startdir/../../cross.sh"
+
+prepare() {
+  cd wine-$_ver
+  sed -i '/^\[PreInstall.ntarm64\]$/,/^$/s/^AddReg=Wow64$/AddReg=Wow64,Wow64Fex/' loader/wine.inf.in
+  grep -q '^AddReg=Wow64,Wow64Fex$' loader/wine.inf.in
+  cat >> loader/wine.inf.in <<'INF'
+
+[Wow64Fex]
+; denial-wine: FEX runs the x86 code (denial-fex-wine).
+HKLM,Software\Microsoft\Wow64\amd64,,,"libarm64ecfex.dll"
+HKLM,Software\Microsoft\Wow64\x86,,,"libwow64fex.dll"
+INF
+}
+
+build() {
+  # Wine's tools, for this workstation.
+  mkdir -p tools
+  (
+    cd tools
+    unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_LIBDIR
+    CC="ccache gcc" ../wine-$_ver/configure --without-x \
+      --without-wayland --without-mingw --disable-tests --enable-win64
+    make __tooldeps__
+    # wrc looks for locale.nls beside its build tree, ../../nls from
+    # tools/wrc; the file lives in the source tree.
+    mkdir -p nls && cp ../wine-$_ver/nls/locale.nls nls/
+  )
+  mkdir -p build
+  cd build
+  # clang links with $target-ld when PATH has one: lld, for every link (the
+  # preloader skips LDFLAGS, and configure rejects -fuse-ld in CC).
+  mkdir -p "$srcdir/ld" && ln -sf /usr/bin/ld.lld "$srcdir/ld/$target-ld"
+  local cc="ccache clang --target=$target --sysroot=$sysroot"
+  PATH=$srcdir/ld:$llvm_mingw/bin:$PATH ../wine-$_ver/configure \
+    --host=aarch64-linux-gnu \
+    --with-wine-tools=../tools \
+    --prefix=/usr --libdir=/usr/lib \
+    --enable-archs=arm64ec,aarch64 \
+    --disable-tests \
+    CC="$cc" CXX="$cc" CFLAGS="-O2" CXXFLAGS="-O2" \
+    CROSSCFLAGS="-O2" \
+    arm64ec_CC="ccache arm64ec-w64-mingw32-clang" \
+    aarch64_CC="ccache aarch64-w64-mingw32-clang" \
+    PKG_CONFIG=pkg-config
+  PATH=$srcdir/ld:$llvm_mingw/bin:$PATH make
+}
+
+package() {
+  cd build
+  PATH=$srcdir/ld:$llvm_mingw/bin:$PATH make DESTDIR="$pkgdir" install
+  find "$pkgdir/usr/lib/wine/aarch64-unix" -name '*.so' -exec llvm-strip --strip-unneeded {} +
+  llvm-strip --strip-unneeded "$pkgdir/usr/bin/wine" "$pkgdir/usr/bin/wineserver" 2>/dev/null || true
+}
