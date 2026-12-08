@@ -2,7 +2,12 @@
 // against the CPU. The layer an image upscaler is built from: NHWC, 16 to
 // 16 channels, stride 1, same padding, LAYERS of them chained in one graph so
 // the middle layers stay on the NPU.
-//   qnn-conv fp16|int8 [HEIGHT WIDTH] [RUNS] [LAYERS]
+//   qnn-conv fp16|int8 [HEIGHT WIDTH] [RUNS] [LAYERS] [copy|dmabuf]
+// copy hands QNN client buffers, which it copies to the NPU on every run.
+// dmabuf allocates the input and output from /dev/dma_heap/system, as a GPU
+// frame would be, registers them with FastRPC (libcdsprpc's
+// remote_register_buf, as for any buffer it did not allocate) and with QNN
+// as shared buffers: the NPU reads and writes them in place.
 // fp16: half floats throughout; passes when every output is within FP16
 // tolerance of the CPU's. int8: 8-bit activations (zero point 128) and
 // weights (symmetric), 32-bit biases, requantized after every layer. The CPU
@@ -10,6 +15,12 @@
 // its distance from the float result is no worse than the CPU int8 chain's
 // (one layer: at least 99.9% of outputs within one step of the CPU's).
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +29,7 @@
 #include <time.h>
 
 #include "QnnInterface.h"
+#include "QnnMem.h"
 #include "QnnTypes.h"
 #include "QnnOpDef.h"
 
@@ -97,6 +109,62 @@ static uint8_t quant_act(float real, float scale) {
 	return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
 }
 
+// A dma-buf from the system heap, mapped. Returns its fd.
+static int heap_alloc(size_t size, void **map) {
+	int heap = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+	if (heap < 0) {
+		perror("qnn-conv: /dev/dma_heap/system");
+		exit(1);
+	}
+	struct dma_heap_allocation_data a = {.len = size, .fd_flags = O_RDWR | O_CLOEXEC};
+	if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &a) < 0) {
+		perror("qnn-conv: DMA_HEAP_IOCTL_ALLOC");
+		exit(1);
+	}
+	close(heap);
+	*map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0);
+	if (*map == MAP_FAILED) {
+		perror("qnn-conv: mmap");
+		exit(1);
+	}
+	return a.fd;
+}
+
+// Brackets CPU access to a dma-buf, so caches and the device agree.
+static void cpu_access(int fd, int end, int write) {
+	struct dma_buf_sync s = {
+		.flags = (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START) |
+			 (write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ)};
+	ioctl(fd, DMA_BUF_IOCTL_SYNC, &s);
+}
+
+// FastRPC's registration of a buffer it did not allocate; fd -1 removes it.
+static void (*remote_register_buf)(void *buf, int size, int fd);
+
+static Qnn_MemHandle_t mem_register(Qnn_ContextHandle_t ctx, int fd, void *map, size_t size,
+				    uint32_t *dims, Qnn_DataType_t dtype) {
+	if (!remote_register_buf) {
+		void *rpc = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_LOCAL);
+		remote_register_buf = rpc ? dlsym(rpc, "remote_register_buf") : NULL;
+		if (!remote_register_buf) {
+			fprintf(stderr, "qnn-conv: no remote_register_buf in libcdsprpc.so\n");
+			exit(1);
+		}
+	}
+	remote_register_buf(map, (int)size, fd);
+	// The HTP backend takes shared buffers as QNN_MEM_TYPE_ION, whatever
+	// allocated them; QNN_MEM_TYPE_DMA_BUF is for other backends.
+	Qnn_MemDescriptor_t d = QNN_MEM_DESCRIPTOR_INIT;
+	d.memShape.numDim = 4;
+	d.memShape.dimSize = dims;
+	d.dataType = dtype;
+	d.memType = QNN_MEM_TYPE_ION;
+	d.ionInfo.fd = fd;
+	Qnn_MemHandle_t h = NULL;
+	check(q.memRegister(ctx, &d, 1, &h), "memRegister");
+	return h;
+}
+
 // One reference layer in float: same padding, NHWC, weights [ky][kx][in][out].
 static void conv_ref(const float *in, float *out, const float *w, const float *b, uint32_t H,
 		     uint32_t W) {
@@ -129,6 +197,7 @@ int main(int argc, char **argv) {
 	int layers = argc > 5 ? atoi(argv[5]) : 1;
 	if (layers < 1 || layers > MAX_LAYERS)
 		layers = 1;
+	int dmabuf = argc > 6 && !strcmp(argv[6], "dmabuf");
 
 	void *so = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
 	if (!so) {
@@ -244,15 +313,40 @@ int main(int argc, char **argv) {
 	check(q.graphFinalize(g, NULL, NULL), "graphFinalize");
 	printf("finalize %.1f ms\n", (now() - t0) * 1e3);
 
-	tin.v1.clientBuf.data = in;
-	tin.v1.clientBuf.dataSize = nin * esize;
-	tout.v1.clientBuf.data = out;
-	tout.v1.clientBuf.dataSize = nin * esize;
+	int infd = -1, outfd = -1;
+	void *inmap = NULL, *outmap = NULL;
+	if (dmabuf) {
+		Qnn_DataType_t dt = int8 ? QNN_DATATYPE_UFIXED_POINT_8 : QNN_DATATYPE_FLOAT_16;
+		infd = heap_alloc(nin * esize, &inmap);
+		outfd = heap_alloc(nin * esize, &outmap);
+		cpu_access(infd, 0, 1);
+		memcpy(inmap, in, nin * esize);
+		cpu_access(infd, 1, 1);
+		tin.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+		tin.v1.memHandle = mem_register(ctx, infd, inmap, nin * esize, din, dt);
+		tout.v1.memType = QNN_TENSORMEMTYPE_MEMHANDLE;
+		tout.v1.memHandle = mem_register(ctx, outfd, outmap, nin * esize, din, dt);
+	} else {
+		tin.v1.clientBuf.data = in;
+		tin.v1.clientBuf.dataSize = nin * esize;
+		tout.v1.clientBuf.data = out;
+		tout.v1.clientBuf.dataSize = nin * esize;
+	}
 	check(q.graphExecute(g, &tin, 1, &tout, 1, NULL, NULL), "graphExecute");
+	if (dmabuf) {	// clear it: the timed runs must write it again
+		cpu_access(outfd, 0, 1);
+		memset(outmap, 0, nin * esize);
+		cpu_access(outfd, 1, 1);
+	}
 	t0 = now();
 	for (int r = 0; r < runs; r++)
 		check(q.graphExecute(g, &tin, 1, &tout, 1, NULL, NULL), "graphExecute");
 	double npu = (now() - t0) / runs;
+	if (dmabuf) {
+		cpu_access(outfd, 0, 0);
+		memcpy(out, outmap, nin * esize);
+		cpu_access(outfd, 1, 0);
+	}
 
 	// The CPU reference, from the values the NPU was given: dequantized (or
 	// half-float) inputs and weights, then each layer rounded to the type.
@@ -301,13 +395,19 @@ int main(int argc, char **argv) {
 		sumerr += e;
 	}
 	double macs = (double)H * W * C * C * K * K * layers;
-	printf("%s %ux%u, %d channels, %d layers: NPU %.3f ms (%.1f GMAC/s), CPU reference %.1f ms (one core, scalar)\n",
-	       argv[1], H, W, C, layers, npu * 1e3, macs / npu / 1e9, cpu * 1e3);
+	printf("%s %s %ux%u, %d channels, %d layers: NPU %.3f ms (%.1f GMAC/s), CPU reference %.1f ms (one core, scalar)\n",
+	       argv[1], dmabuf ? "dmabuf" : "copy", H, W, C, layers, npu * 1e3, macs / npu / 1e9, cpu * 1e3);
 	printf("against the CPU %s chain: max %.5f%s, mean %.6f, %zu of %zu beyond %s\n", argv[1],
 	       maxerr, int8 ? " steps" : "", sumerr / nin, bad, nin, int8 ? "one step" : "tolerance");
 	if (int8)
 		printf("against exact float: NPU mean %.3f steps, CPU int8 chain %.3f steps\n",
 		       npu_exact / nin, cpu_exact / nin);
+	if (dmabuf) {
+		Qnn_MemHandle_t h[2] = {tin.v1.memHandle, tout.v1.memHandle};
+		q.memDeRegister(h, 2);
+		remote_register_buf(inmap, (int)(nin * esize), -1);
+		remote_register_buf(outmap, (int)(nin * esize), -1);
+	}
 	q.contextFree(ctx, NULL);
 	if (dev && q.deviceFree)
 		q.deviceFree(dev);

@@ -33,7 +33,7 @@ On the phone, a folder with `qnn-conv` and, from `$Q/lib/aarch64-oe-linux-gcc11.
 libQnnSystem.so, so never the same folder). As root or a member of `fastrpc`:
 
     LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH="$PWD/dsp;/usr/lib/rfsa/adsp" \
-      ./qnn-conv fp16|int8 HEIGHT WIDTH RUNS LAYERS
+      ./qnn-conv fp16|int8 HEIGHT WIDTH RUNS LAYERS [copy|dmabuf]
 
 FP16 passes when every output is within FP16 tolerance of the CPU's. INT8
 (activations with zero point 128, symmetric weights, 32-bit biases) is
@@ -53,6 +53,29 @@ Pad 4 (v81), 2026-12-08, all PASS:
 | 1920x1080 | 8 | | 33.5 ms | INT8 2.77 ms per extra layer, 3.8 times 720p's for 2.25 times the pixels |
 
 INT8 after 8 layers: NPU 0.439 output steps from exact float, the CPU's own
-INT8 chain 0.438. An upscaler should be INT8, keep most layers at a lower
-resolution than the output (720p and below run well; 1080p falls off), and
-pass frames as dma-buf memory handles instead of copied client buffers.
+INT8 chain 0.438. An upscaler should be INT8 and keep most layers at a lower
+resolution than the output (720p and below run well; 1080p falls off).
+
+`dmabuf` (zero copy) allocates the input and output from
+`/dev/dma_heap/system`, as a GPU's exported frame would be, registers them
+with FastRPC (`remote_register_buf` in libcdsprpc, for buffers it did not
+allocate) and with QNN as `QNN_MEM_TYPE_ION`. The HTP backend takes shared
+buffers only as ION, whatever allocated them: `QNN_MEM_TYPE_DMA_BUF` is for
+the LPAI backend and crashes in the HTP's memRegister. CPU access to the
+buffers is bracketed with `DMA_BUF_IOCTL_SYNC`, outside the timed runs.
+
+Pad 4, INT8, all PASS:
+
+| Size | Layers | copy | dmabuf |
+|---|---|---|---|
+| 16x16 | 1 | | 0.97 ms |
+| 64x64 | 1 | | 0.86 ms |
+| 1280x720 | 1 | 7.04 ms | 3.90 ms |
+| 1280x720 | 8 | 12.1 ms | 8.63 ms |
+| 1920x1080 | 1 | 13.6 ms | 7.22 ms |
+
+FP16 at 720p, one layer: 15.4 ms copied, 9.6 ms in place. About 0.9 ms of
+every call is fixed (the round trip to the CDSP at QNN's default power
+vote); at 720p the first layer adds about 2.3 ms for moving 16 channels in
+and out of the HTP's own layout, which a 3 or 4 channel frame makes
+smaller; every further layer costs 0.73 ms.
