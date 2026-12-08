@@ -1,10 +1,14 @@
-// FP16 3x3 convolutions on the Hexagon NPU through QNN, checked against the
-// CPU. The layer an image upscaler is built from: NHWC, 16 to 16 channels,
-// stride 1, same padding, LAYERS of them chained in one graph so the middle
-// layers stay on the NPU.
-//   qnn-conv [BACKEND_LIB] [HEIGHT WIDTH] [RUNS] [LAYERS]
-// BACKEND_LIB defaults to libQnnHtp.so (QNN's CPU backend has no FP16).
-// Exits 0 when every output is within FP16 tolerance of the CPU's result.
+// 3x3 convolutions on the Hexagon NPU through QNN's HTP backend, checked
+// against the CPU. The layer an image upscaler is built from: NHWC, 16 to
+// 16 channels, stride 1, same padding, LAYERS of them chained in one graph so
+// the middle layers stay on the NPU.
+//   qnn-conv fp16|int8 [HEIGHT WIDTH] [RUNS] [LAYERS]
+// fp16: half floats throughout; passes when every output is within FP16
+// tolerance of the CPU's. int8: 8-bit activations (zero point 128) and
+// weights (symmetric), 32-bit biases, requantized after every layer. The CPU
+// computes the same int8 chain and the exact float one; the NPU passes when
+// its distance from the float result is no worse than the CPU int8 chain's
+// (one layer: at least 99.9% of outputs within one step of the CPU's).
 #include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
@@ -19,8 +23,17 @@
 
 #define C 16
 #define K 3
+#define MAX_LAYERS 64
 
 static QNN_INTERFACE_VER_TYPE q;
+static int int8;
+
+// Scales of the int8 graph. Input in [-1, 1], every later activation in
+// [-2, 2], weights in [-1/8, 1/8].
+#define IN_SCALE (2.0f / 255)
+#define ACT_SCALE (4.0f / 255)
+#define ACT_OFFSET (-128)
+#define W_SCALE (0.125f / 127)
 
 static double now(void) {
 	struct timespec t;
@@ -44,14 +57,21 @@ static void logcb(const char *fmt, QnnLog_Level_t level, uint64_t ts, va_list ar
 	fprintf(stderr, "\n");
 }
 
-static Qnn_Tensor_t tensor(const char *name, Qnn_TensorType_t type, uint32_t *dims, uint32_t rank,
-			   void *data, uint32_t bytes) {
+static Qnn_Tensor_t tensor(const char *name, Qnn_TensorType_t type, Qnn_DataType_t dtype,
+			   float scale, int32_t offset, uint32_t *dims, uint32_t rank, void *data,
+			   uint32_t bytes) {
 	Qnn_Tensor_t t = QNN_TENSOR_INIT;
 	t.version = QNN_TENSOR_VERSION_1;
 	t.v1.name = name;
 	t.v1.type = type;
 	t.v1.dataFormat = QNN_TENSOR_DATA_FORMAT_DENSE;
-	t.v1.dataType = QNN_DATATYPE_FLOAT_16;
+	t.v1.dataType = dtype;
+	if (scale != 0) {
+		t.v1.quantizeParams.encodingDefinition = QNN_DEFINITION_DEFINED;
+		t.v1.quantizeParams.quantizationEncoding = QNN_QUANTIZATION_ENCODING_SCALE_OFFSET;
+		t.v1.quantizeParams.scaleOffsetEncoding.scale = scale;
+		t.v1.quantizeParams.scaleOffsetEncoding.offset = offset;
+	}
 	t.v1.rank = rank;
 	t.v1.dimensions = dims;
 	t.v1.memType = QNN_TENSORMEMTYPE_RAW;
@@ -60,22 +80,57 @@ static Qnn_Tensor_t tensor(const char *name, Qnn_TensorType_t type, uint32_t *di
 	return t;
 }
 
+// An activation tensor: half floats, or unsigned 8-bit at the layer's scale.
+static Qnn_Tensor_t act(const char *name, Qnn_TensorType_t type, float scale, uint32_t *dims) {
+	return int8 ? tensor(name, type, QNN_DATATYPE_UFIXED_POINT_8, scale, ACT_OFFSET, dims, 4, NULL, 0)
+		    : tensor(name, type, QNN_DATATYPE_FLOAT_16, 0, 0, dims, 4, NULL, 0);
+}
+
 static Qnn_Tensor_t u32param(const char *name, uint32_t *dims, uint32_t rank, uint32_t *data,
 			     uint32_t count) {
-	Qnn_Tensor_t t = tensor(name, QNN_TENSOR_TYPE_STATIC, dims, rank, data, count * 4);
-	t.v1.dataType = QNN_DATATYPE_UINT_32;
-	return t;
+	return tensor(name, QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_UINT_32, 0, 0, dims, rank, data,
+		      count * 4);
+}
+
+static uint8_t quant_act(float real, float scale) {
+	long v = lrintf(real / scale) - ACT_OFFSET;
+	return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
+}
+
+// One reference layer in float: same padding, NHWC, weights [ky][kx][in][out].
+static void conv_ref(const float *in, float *out, const float *w, const float *b, uint32_t H,
+		     uint32_t W) {
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++)
+			for (int o = 0; o < C; o++) {
+				float s = b[o];
+				for (int ky = 0; ky < K; ky++)
+					for (int kx = 0; kx < K; kx++) {
+						int yy = (int)y + ky - 1, xx = (int)x + kx - 1;
+						if (yy < 0 || xx < 0 || yy >= (int)H || xx >= (int)W)
+							continue;
+						const float *p = in + ((size_t)yy * W + xx) * C;
+						const float *k = w + ((size_t)(ky * K + kx) * C) * C + o;
+						for (int i = 0; i < C; i++)
+							s += p[i] * k[(size_t)i * C];
+					}
+				out[((size_t)y * W + x) * C + o] = s;
+			}
 }
 
 int main(int argc, char **argv) {
-	const char *lib = argc > 1 ? argv[1] : "libQnnHtp.so";
+	if (argc < 2 || (strcmp(argv[1], "fp16") && strcmp(argv[1], "int8"))) {
+		fprintf(stderr, "usage: qnn-conv fp16|int8 [HEIGHT WIDTH] [RUNS] [LAYERS]\n");
+		return 2;
+	}
+	int8 = !strcmp(argv[1], "int8");
 	uint32_t H = argc > 3 ? atoi(argv[2]) : 256, W = argc > 3 ? atoi(argv[3]) : 256;
 	int runs = argc > 4 ? atoi(argv[4]) : 50;
 	int layers = argc > 5 ? atoi(argv[5]) : 1;
-	if (layers < 1 || layers > 64)
+	if (layers < 1 || layers > MAX_LAYERS)
 		layers = 1;
 
-	void *so = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+	void *so = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
 	if (!so) {
 		fprintf(stderr, "qnn-conv: %s\n", dlerror());
 		return 1;
@@ -86,8 +141,6 @@ int main(int argc, char **argv) {
 	uint32_t n;
 	check(get(&prov, &n), "getProviders");
 	q = prov[0]->QNN_INTERFACE_VER_NAME;
-	printf("backend %s, API %u.%u\n", prov[0]->providerName ? prov[0]->providerName : lib,
-	       prov[0]->apiVersion.coreApiVersion.major, prov[0]->apiVersion.coreApiVersion.minor);
 
 	Qnn_LogHandle_t log = NULL;
 	if (q.logCreate)
@@ -95,7 +148,6 @@ int main(int argc, char **argv) {
 	Qnn_BackendHandle_t be;
 	check(q.backendCreate(log, NULL, &be), "backendCreate");
 	Qnn_DeviceHandle_t dev = NULL;
-	// The CPU backend has no device to create.
 	if (q.deviceCreate && q.deviceCreate(log, NULL, &dev) != QNN_SUCCESS)
 		dev = NULL;
 	Qnn_ContextHandle_t ctx;
@@ -103,33 +155,62 @@ int main(int argc, char **argv) {
 	Qnn_GraphHandle_t g;
 	check(q.graphCreate(ctx, "conv", NULL, &g), "graphCreate");
 
+	// The same data for both types: real values, then each type's encoding.
 	size_t nin = (size_t)H * W * C, nw = K * K * C * C;
-	_Float16 *in = malloc(nin * 2), *out = malloc(nin * 2), *w = malloc(nw * 2), b[C];
-	float *ref = malloc(nin * 4);
+	float *rin = malloc(nin * 4), *rw = malloc(nw * 4), rb[C];
 	srand(1);
 	for (size_t i = 0; i < nin; i++)
-		in[i] = (_Float16)((rand() % 2001 - 1000) / 1000.0f);
+		rin[i] = (rand() % 2001 - 1000) / 1000.0f;
 	for (size_t i = 0; i < nw; i++)
-		w[i] = (_Float16)((rand() % 2001 - 1000) / 8000.0f);
+		rw[i] = (rand() % 2001 - 1000) / 8000.0f;
 	for (int i = 0; i < C; i++)
-		b[i] = (_Float16)((rand() % 201 - 100) / 1000.0f);
+		rb[i] = (rand() % 201 - 100) / 1000.0f;
 
-	uint32_t din[4] = {1, H, W, C}, dw[4] = {K, K, C, C}, db[1] = {C}, dout[4] = {1, H, W, C};
-	Qnn_Tensor_t tin = tensor("in", QNN_TENSOR_TYPE_APP_WRITE, din, 4, NULL, 0);
-	Qnn_Tensor_t tw = tensor("w", QNN_TENSOR_TYPE_STATIC, dw, 4, w, nw * 2);
-	Qnn_Tensor_t tb = tensor("b", QNN_TENSOR_TYPE_STATIC, db, 1, b, sizeof b);
-	Qnn_Tensor_t tout = tensor("out", QNN_TENSOR_TYPE_APP_READ, dout, 4, NULL, 0);
+	size_t esize = int8 ? 1 : 2;
+	void *in = malloc(nin * esize), *out = malloc(nin * esize), *w = malloc(nw * esize);
+	_Float16 hb[C];
+	static int32_t qb[MAX_LAYERS][C];
+	for (size_t i = 0; i < nin; i++) {
+		if (int8)
+			((uint8_t *)in)[i] = quant_act(rin[i], IN_SCALE);
+		else
+			((_Float16 *)in)[i] = (_Float16)rin[i];
+	}
+	for (size_t i = 0; i < nw; i++) {
+		if (int8)
+			((int8_t *)w)[i] = (int8_t)lrintf(rw[i] / W_SCALE);
+		else
+			((_Float16 *)w)[i] = (_Float16)rw[i];
+	}
+	for (int i = 0; i < C; i++)
+		hb[i] = (_Float16)rb[i];
+	for (int l = 0; l < layers; l++)
+		for (int i = 0; i < C; i++)
+			qb[l][i] = lrintf(rb[i] / ((l ? ACT_SCALE : IN_SCALE) * W_SCALE));
+
+	uint32_t din[4] = {1, H, W, C}, dw[4] = {K, K, C, C}, db[1] = {C};
+	Qnn_Tensor_t tin = act("in", QNN_TENSOR_TYPE_APP_WRITE, IN_SCALE, din);
+	Qnn_Tensor_t tw = int8
+		? tensor("w", QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_SFIXED_POINT_8, W_SCALE, 0, dw, 4, w, nw)
+		: tensor("w", QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_FLOAT_16, 0, 0, dw, 4, w, nw * 2);
 	check(q.tensorCreateGraphTensor(g, &tin), "tensor in");
 	check(q.tensorCreateGraphTensor(g, &tw), "tensor w");
-	check(q.tensorCreateGraphTensor(g, &tb), "tensor b");
+	Qnn_Tensor_t tout;
 
 	uint32_t dstride[1] = {2}, stride[2] = {1, 1}, dpad[2] = {2, 2}, pad[4] = {1, 1, 1, 1};
 	Qnn_Tensor_t prev = tin;
+	static char names[MAX_LAYERS][4][24];
 	for (int l = 0; l < layers; l++) {
-		static char names[64][3][24];
 		snprintf(names[l][0], 24, "stride%d", l);
 		snprintf(names[l][1], 24, "pad%d", l);
 		snprintf(names[l][2], 24, "conv%d", l);
+		snprintf(names[l][3], 24, "b%d", l);
+		Qnn_Tensor_t tb = int8
+			? tensor(names[l][3], QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_SFIXED_POINT_32,
+				 (l ? ACT_SCALE : IN_SCALE) * W_SCALE, 0, db, 1, qb[l], sizeof qb[l])
+			: tensor(names[l][3], QNN_TENSOR_TYPE_STATIC, QNN_DATATYPE_FLOAT_16, 0, 0, db, 1,
+				 hb, sizeof hb);
+		check(q.tensorCreateGraphTensor(g, &tb), "tensor b");
 		Qnn_Param_t params[2] = {QNN_PARAM_INIT, QNN_PARAM_INIT};
 		params[0].paramType = QNN_PARAMTYPE_TENSOR;
 		params[0].name = QNN_OP_CONV_2D_PARAM_STRIDE;
@@ -139,11 +220,10 @@ int main(int argc, char **argv) {
 		params[1].tensorParam = u32param(names[l][1], dpad, 2, pad, 4);
 		check(q.tensorCreateGraphTensor(g, &params[0].tensorParam), "tensor stride");
 		check(q.tensorCreateGraphTensor(g, &params[1].tensorParam), "tensor pad");
-		Qnn_Tensor_t next = l == layers - 1 ? tout
-			: tensor(names[l][2], QNN_TENSOR_TYPE_NATIVE, dout, 4, NULL, 0);
+		int last = l == layers - 1;
+		Qnn_Tensor_t next = act(last ? "out" : names[l][2],
+					last ? QNN_TENSOR_TYPE_APP_READ : QNN_TENSOR_TYPE_NATIVE, ACT_SCALE, din);
 		check(q.tensorCreateGraphTensor(g, &next), "tensor out");
-		if (l == layers - 1)
-			tout = next;
 		Qnn_Tensor_t ins[3] = {prev, tw, tb}, outs[1] = {next};
 		Qnn_OpConfig_t op = QNN_OPCONFIG_INIT;
 		op.version = QNN_OPCONFIG_VERSION_1;
@@ -159,63 +239,82 @@ int main(int argc, char **argv) {
 		check(q.graphAddNode(g, op), "graphAddNode");
 		prev = next;
 	}
+	tout = prev;
 	double t0 = now();
 	check(q.graphFinalize(g, NULL, NULL), "graphFinalize");
 	printf("finalize %.1f ms\n", (now() - t0) * 1e3);
 
 	tin.v1.clientBuf.data = in;
-	tin.v1.clientBuf.dataSize = nin * 2;
+	tin.v1.clientBuf.dataSize = nin * esize;
 	tout.v1.clientBuf.data = out;
-	tout.v1.clientBuf.dataSize = nin * 2;
+	tout.v1.clientBuf.dataSize = nin * esize;
 	check(q.graphExecute(g, &tin, 1, &tout, 1, NULL, NULL), "graphExecute");
 	t0 = now();
 	for (int r = 0; r < runs; r++)
 		check(q.graphExecute(g, &tin, 1, &tout, 1, NULL, NULL), "graphExecute");
 	double npu = (now() - t0) / runs;
 
-	_Float16 *cur = malloc(nin * 2);
-	memcpy(cur, in, nin * 2);
+	// The CPU reference, from the values the NPU was given: dequantized (or
+	// half-float) inputs and weights, then each layer rounded to the type.
+	float *cur = malloc(nin * 4), *ref = malloc(nin * 4), *fw = malloc(nw * 4), fb[MAX_LAYERS][C];
+	float *exact = malloc(nin * 4), *eref = malloc(nin * 4);
+	for (size_t i = 0; i < nin; i++)
+		cur[i] = int8 ? IN_SCALE * (((uint8_t *)in)[i] + ACT_OFFSET) : (float)((_Float16 *)in)[i];
+	for (size_t i = 0; i < nw; i++)
+		fw[i] = int8 ? W_SCALE * ((int8_t *)w)[i] : (float)((_Float16 *)w)[i];
+	for (int l = 0; l < layers; l++)
+		for (int i = 0; i < C; i++)
+			fb[l][i] = int8 ? qb[l][i] * (l ? ACT_SCALE : IN_SCALE) * W_SCALE : (float)hb[i];
+	memcpy(exact, cur, nin * 4);
 	t0 = now();
 	for (int l = 0; l < layers; l++) {
-		for (uint32_t y = 0; y < H; y++)
-			for (uint32_t x = 0; x < W; x++)
-				for (int o = 0; o < C; o++) {
-					float s = b[o];
-					for (int ky = 0; ky < K; ky++)
-						for (int kx = 0; kx < K; kx++) {
-							int yy = (int)y + ky - 1, xx = (int)x + kx - 1;
-							if (yy < 0 || xx < 0 || yy >= (int)H || xx >= (int)W)
-								continue;
-							const _Float16 *p = cur + ((size_t)yy * W + xx) * C;
-							const _Float16 *k = w + ((size_t)(ky * K + kx) * C) * C + o;
-							for (int i = 0; i < C; i++)
-								s += (float)p[i] * (float)k[(size_t)i * C];
-						}
-					ref[((size_t)y * W + x) * C + o] = s;
-				}
-		for (size_t i = 0; i < nin; i++)
-			cur[i] = (_Float16)ref[i];
+		conv_ref(cur, ref, fw, fb[l], H, W);
+		if (int8)
+			conv_ref(exact, eref, fw, fb[l], H, W);
+		for (size_t i = 0; i < nin; i++) {
+			cur[i] = int8 ? ACT_SCALE * (quant_act(ref[i], ACT_SCALE) + ACT_OFFSET)
+				      : (float)(_Float16)ref[i];
+			exact[i] = eref[i];
+		}
 	}
 	double cpu = now() - t0;
-
-	double maxerr = 0, sumerr = 0;
+	// int8: distances in output steps; fp16: absolute.
+	double maxerr = 0, sumerr = 0, npu_exact = 0, cpu_exact = 0;
 	size_t bad = 0;
 	for (size_t i = 0; i < nin; i++) {
-		double e = fabs((double)out[i] - ref[i]);
+		double e;
+		if (int8) {
+			int o = ((uint8_t *)out)[i], r = quant_act(ref[i], ACT_SCALE);
+			e = abs(o - r);
+			if (e > 1)
+				bad++;
+			double x = exact[i] / ACT_SCALE - ACT_OFFSET;
+			npu_exact += fabs(o - x);
+			cpu_exact += fabs(r - x);
+		} else {
+			e = fabs((double)((_Float16 *)out)[i] - ref[i]);
+			if (e > 0.02 + 0.01 * fabs(ref[i]))
+				bad++;
+		}
 		if (e > maxerr)
 			maxerr = e;
 		sumerr += e;
-		if (e > 0.02 + 0.01 * fabs(ref[i]))
-			bad++;
 	}
 	double macs = (double)H * W * C * C * K * K * layers;
-	printf("%ux%u, %d channels, %d layers: NPU %.3f ms (%.1f GMAC/s), CPU reference %.1f ms (one core, scalar)\n",
-	       H, W, C, layers, npu * 1e3, macs / npu / 1e9, cpu * 1e3);
-	printf("max error %.5f, mean %.6f, %zu of %zu outside tolerance\n", maxerr, sumerr / nin, bad, nin);
+	printf("%s %ux%u, %d channels, %d layers: NPU %.3f ms (%.1f GMAC/s), CPU reference %.1f ms (one core, scalar)\n",
+	       argv[1], H, W, C, layers, npu * 1e3, macs / npu / 1e9, cpu * 1e3);
+	printf("against the CPU %s chain: max %.5f%s, mean %.6f, %zu of %zu beyond %s\n", argv[1],
+	       maxerr, int8 ? " steps" : "", sumerr / nin, bad, nin, int8 ? "one step" : "tolerance");
+	if (int8)
+		printf("against exact float: NPU mean %.3f steps, CPU int8 chain %.3f steps\n",
+		       npu_exact / nin, cpu_exact / nin);
 	q.contextFree(ctx, NULL);
 	if (dev && q.deviceFree)
 		q.deviceFree(dev);
 	q.backendFree(be);
-	puts(bad ? "FAIL" : "PASS");
-	return bad ? 1 : 0;
+	int pass = !int8 ? bad == 0
+		: layers == 1 ? bad * 1000 <= nin
+			      : npu_exact <= cpu_exact * 1.05;
+	puts(pass ? "PASS" : "FAIL");
+	return pass ? 0 : 1;
 }

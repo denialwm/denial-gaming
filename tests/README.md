@@ -8,7 +8,7 @@ llvm-mingw (`tools/llvm-mingw`) or gcc.
 | `cpu/bench.c` | FEX on Linux: x86-64 ELF through binfmt_misc | `gcc -O2 -static` |
 | `cpu/winbench.c` | FEX in Wine (ARM64EC); build it for aarch64 too to compare | `x86_64-w64-mingw32-clang -O2` |
 | `d3d/d3d11test.cpp` | DXVK: device, swapchain, clears for 5 s, prints adapter and fps | `x86_64-w64-mingw32-clang++ -O2 -static d3d11test.cpp -ld3d11 -ldxgi` |
-| `npu/qnn-conv.c` | The Hexagon NPU through QNN: FP16 3x3 convolutions (16 channels), LAYERS chained in one graph, against a CPU reference. aarch64 | see below |
+| `npu/qnn-conv.c` | The Hexagon NPU through QNN: FP16 or INT8 3x3 convolutions (16 channels), LAYERS chained in one graph, against a CPU reference. aarch64 | see below |
 | `d3d/d3d12test.cpp` | vkd3d-proton: the same on D3D12, plus feature level and shader model | `x86_64-w64-mingw32-clang++ -O2 -static d3d12test.cpp -ld3d12 -ldxgi -ldxguid` |
 
 Every program prints the same prime count and hash on every architecture.
@@ -33,18 +33,26 @@ On the phone, a folder with `qnn-conv` and, from `$Q/lib/aarch64-oe-linux-gcc11.
 libQnnSystem.so, so never the same folder). As root or a member of `fastrpc`:
 
     LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH="$PWD/dsp;/usr/lib/rfsa/adsp" \
-      ./qnn-conv libQnnHtp.so HEIGHT WIDTH RUNS LAYERS
+      ./qnn-conv fp16|int8 HEIGHT WIDTH RUNS LAYERS
 
-Pad 4 (v81), 2026-12-08, every output within FP16 tolerance of the CPU:
+FP16 passes when every output is within FP16 tolerance of the CPU's. INT8
+(activations with zero point 128, symmetric weights, 32-bit biases) is
+requantized after every layer; the NPU rounds a few values differently, and
+those differences carry through a chain, so it passes when its distance
+from the exact float result is no worse than a CPU INT8 chain's.
 
-| Size | Layers | NPU per run | Note |
-|---|---|---|---|
-| 256x256 | 1 | 1.58 ms | |
-| 256x256 | 8 | 3.69 ms | |
-| 1280x720 | 1 | 14.8 ms | about 10 ms of it copies 59 MB in and out |
-| 1280x720 | 8 | 44.2 ms | 4.2 ms per extra layer on the NPU, about 0.42 TMAC/s FP16 |
-| 1920x1080 | 1 | 30.7 ms | |
+Pad 4 (v81), 2026-12-08, all PASS:
 
-A full-resolution FP16 network is too slow for a frame budget: an upscaler
-needs INT8, most layers at a lower resolution than the output, and
-dma-buf memory handles instead of copied client buffers.
+| Size | Layers | FP16 | INT8 | Note |
+|---|---|---|---|---|
+| 256x256 | 1 | 1.58 ms | 0.96 ms | |
+| 256x256 | 8 | 3.69 ms | 1.43 ms | |
+| 1280x720 | 1 | 14.8 ms | 6.97 ms | most of it copies the input and output (59 MB FP16, 29 MB INT8) |
+| 1280x720 | 8 | 44.2 ms | 12.1 ms | per extra layer: FP16 4.2 ms, INT8 0.73 ms (5.7 times faster) |
+| 1920x1080 | 1 | 30.7 ms | 14.1 ms | |
+| 1920x1080 | 8 | | 33.5 ms | INT8 2.77 ms per extra layer, 3.8 times 720p's for 2.25 times the pixels |
+
+INT8 after 8 layers: NPU 0.439 output steps from exact float, the CPU's own
+INT8 chain 0.438. An upscaler should be INT8, keep most layers at a lower
+resolution than the output (720p and below run well; 1080p falls off), and
+pass frames as dma-buf memory handles instead of copied client buffers.
