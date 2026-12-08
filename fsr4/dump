@@ -1,0 +1,22 @@
+#!/bin/bash
+# dump OUTDIR SKIP COUNT: run the FSR sample off-screen with the vkd3d dumper.
+# HASHES (a file of shader hashes) and PREFIXES (resource names) override
+# what is dumped; SKIP and COUNT count only dispatches of those shaders.
+S=$(cd "$(dirname "$0")" && pwd); L=$HOME/.cache/denial-gaming/fsr4/logs; mkdir -p "$L"; O=$1; mkdir -p "$O"; rm -rf "$O"/*
+export LAUNCH_PREFIX= CHILD_ENV="WINEDLLOVERRIDES=amdxc64=d;d3d12,d3d12core=n VKD3D_FSRDUMP_DIR=Z:$O VKD3D_FSRDUMP_HASHES=Z:${HASHES:-$HOME/.cache/denial-gaming/fsr4/fsr-hashes.txt} VKD3D_FSRDUMP_PREFIXES=${PREFIXES:-FSR4UPSCALER,HDR11Color,DepthTarget,MotionVectorTarget,ReactiveMask,TransCompMask,UpscaleIntermediateTarget} VKD3D_FSRDUMP_SKIP=$2 VKD3D_FSRDUMP_COUNT=$3"
+cd "$S"
+LOGDIR=$L VKDEV=${VKDEV:-1002:7550} setsid ./run-offscreen -resolution 1920 1080 > $L/dump-run.txt 2>&1 &
+pid=$!
+python3 -c "
+import time,os
+f='$O/snapshots.txt'; t=time.time()
+while time.time()-t<${WAIT:-150}:
+    if os.path.exists(f) and open(f).read().rstrip().endswith('done'): break
+    time.sleep(1)
+print('waited', int(time.time()-t))"
+kill -9 -- -$pid 2>/dev/null
+pkill -9 -f "gamescope --backend headless --prefer-vk-device 1002:7550"
+pkill -9 -f "gamescopereaper -- env WINEDLLOVERRIDES=amdxc64"
+P=$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-12/files/bin/wineserver
+WINEPREFIX=$HOME/.cache/denial-gaming/ffx-prefix/pfx $P -k 2>/dev/null
+true

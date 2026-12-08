@@ -9,6 +9,7 @@ llvm-mingw (`tools/llvm-mingw`) or gcc.
 | `cpu/winbench.c` | FEX in Wine (ARM64EC); build it for aarch64 too to compare | `x86_64-w64-mingw32-clang -O2` |
 | `d3d/d3d11test.cpp` | DXVK: device, swapchain, clears for 5 s, prints adapter and fps | `x86_64-w64-mingw32-clang++ -O2 -static d3d11test.cpp -ld3d11 -ldxgi` |
 | `npu/qnn-conv.c` | The Hexagon NPU through QNN: FP16 or INT8 3x3 convolutions (16 channels), LAYERS chained in one graph, against a CPU reference. aarch64 | see below |
+| `npu/fsr4-npu.c`, `npu/fsr4-gpu.c` | FSR 4's INT8 network on the Hexagon NPU, built from the op list `fsr4/tools/qnn_graph.py` exports, against the NumPy reference; with `frame`, the whole frame: prepass and final pass on the GPU (Vulkan), network on the NPU, dma-bufs between them. aarch64 | as qnn-conv, plus Vulkan |
 | `d3d/d3d12test.cpp` | vkd3d-proton: the same on D3D12, plus feature level and shader model | `x86_64-w64-mingw32-clang++ -O2 -static d3d12test.cpp -ld3d12 -ldxgi -ldxguid` |
 
 Every program prints the same prime count and hash on every architecture.
@@ -108,3 +109,116 @@ activations, 9.4 steps from exact float for both the NPU and the CPU INT8
 chain.) Polling saves under 0.25 ms a call for a spinning CPU core. Burst
 keeps the NPU at its top clock and awake: an upscaler should vote it only
 while frames come, and its power draw is not measured yet.
+
+### FSR 4 network
+
+`npu/fsr4-npu.c` builds AMD's FSR 4.1.1 INT8 network (decoded in
+`fsr4/README.md`) from `graph.bin`, the op list `fsr4/tools/qnn_graph.py
+DUMPDIR OUTDIR` writes from a frame dump, with `input.bin` (a prepass tensor)
+and `expected.bin` (the reference head output). It only reads them; the
+weights come from AMD's DLL through the dump, never from this repository.
+
+    ./fsr4-npu DIR [RUNS|stream] [copy|dmabuf] [default|burst]
+
+Every activation is int8 at scale 1, so the NPU holds the shaders' own
+integers, and a conv's weight scale carries the requantization. 38
+convolutions plus concats, SpaceToDepth and DepthToSpace; the 3x3 of a
+block runs over all channels with zero weights outside its groups, and the
+residual skip enters the last 1x1 as extra input channels. The head converts
+to int16 first: the HTP has no int8-in, int16-out conv.
+
+Pad 4, 960x540x16 in, 960x540x32 int16 out (1920x1080 output frame), 30 runs:
+
+| Buffers | Vote | Mean | Best |
+|---|---|---|---|
+| copy | burst | 9.22 ms | 6.60 ms |
+| dmabuf | burst | 5.53 ms | 4.23 ms |
+| dmabuf | default | 22.24 ms | 20.32 ms |
+
+Graph preparation takes 4.1 s. The runner keeps the prepared graph as a QNN
+context binary in `DIR/context.bin` (1.1 MB, tagged with a hash of
+`graph.bin`), and the next start loads it in 16 ms with the same output byte
+for byte. A changed `graph.bin`, or a binary the QNN libraries no longer
+accept, is prepared again. The prepared graph spills 22.6 MB to DDR.
+
+The NPU does not match the shaders bit for bit, and cannot: it rounds ties
+up where AMD's shaders round them to even (one op alone matches exactly
+when emulated with ties up), and in convs over concatenated inputs it rounds
+some ties down. Every flipped step travels through the network: after 65
+ops the tensor is off by 2 steps on average, and the head values by 0.2 on
+the log2 scale of its sigmoids. In the frame that comes out (History, the
+final pass from `fsr4/tools/final.py` fed with the NPU's head), that is
+63.5 dB PSNR against AMD's, mean error 0.0002 of the encoded range, against
+77 dB for the exact integer path. The history weight differs by more than
+0.05 on 3 % of pixels, the kernel scale on 14 %.
+
+`stream` in place of RUNS reads input tensors from stdin and writes the
+head values to stdout, one frame each, for `fsr4/tools/loop.py`, which runs
+16 consecutive frames in a closed loop (our History and Recurrent feed our
+next frame) and compares every frame with AMD's:
+
+| Frame | Exact path, History | NPU closed loop | NPU from AMD's state |
+|---|---|---|---|
+| 0 | 65.0 dB | 62.9 dB | 62.9 dB |
+| 3 | 58.9 dB | 51.3 dB | 63.1 dB |
+| 7 | 56.7 dB | 48.7 dB | 62.6 dB |
+| 15 | 54.3 dB | 47.9 dB | 62.8 dB |
+
+The difference builds up for about six frames, then holds near 48 dB: the
+history weight forgets old frames as fast as new differences come in. The
+recurrent channels settle at a mean difference of 0.068 (0.038 on the exact
+path). The exact path drifts too, because our prepass is off by one on
+0.4 % of its tensor (fp16 rounding order): that alone costs 12 dB in one
+frame, so the network reacts strongly to its input, and the game's own
+prepass on another GPU would drift the same way. At frame 15 the NPU's
+History differs from AMD's by more than 2/255 of the encoded range on 4 %
+of pixels and by more than 8/255 on 0.2 %, all on thin high-contrast edges;
+side by side the frames look the same.
+
+### The whole frame: GPU and NPU
+
+`frame DATA` in place of RUNS runs one frame on the phone end to end: the
+prepass on the GPU (`fsr4/shaders/prepass.comp`), the network on the NPU,
+the final pass on the GPU (`fsr4/shaders/final.comp`). The network's input
+and output are dma-bufs from `/dev/dma_heap/system` that both sides use:
+Vulkan imports them (`VK_EXT_external_memory_dma_buf`) and QNN registers
+them, so nothing is copied between GPU and NPU. DATA is one frame's inputs
+and references from `fsr4/tools/frame_data.py DUMPDIR OUTDIR`; DIR also
+holds the shaders as `prepass.spv` and `final.spv`. Build:
+
+    glslc --target-env=vulkan1.2 -O fsr4/shaders/prepass.comp -o prepass.spv
+    glslc --target-env=vulkan1.2 -O fsr4/shaders/final.comp -o final.spv
+    aarch64-linux-gnu-gcc -O2 --sysroot=$S -isystem $S/usr/include -I$Q/include/QNN \
+      -I$Q/include -B$S/usr/lib -L$S/usr/lib npu/fsr4-npu.c npu/fsr4-gpu.c \
+      -o fsr4-npu -ldl -lm -lvulkan
+    ./fsr4-npu DIR frame DATA [RUNS]
+
+It checks each pass against the NumPy references and AMD's frame (frame 301
+of the FSR 4 sample, Pad 4, Turnip on the Adreno 840):
+
+| Check | Result |
+|---|---|
+| Prepass tensor vs `prepass.py` | 99.59 % exact, the rest off by 1 |
+| HistoryReprojected vs AMD | 87.9 dB |
+| Final pass on the exact head: History vs AMD | 101.8 dB |
+| Final pass: Recurrent vs `final.py` | 100 % exact |
+| Whole frame with the NPU: History vs AMD | 63.1 dB, as the NumPy run |
+
+The shaders keep the references' order of float operations (`precise`, no
+fused multiply-add). The prepass conv multiplies in native fp16, which
+rounds like the reference; rounding the products in software instead took
+3 ms more. Bilinear history and Recurrent use the hardware sampler, as
+AMD's shaders do: closer to AMD than to the NumPy model.
+
+Time per frame (prepass, network and final run one after another, each
+waited for):
+
+| GPU clock | Frame | Prepass | Network | Final |
+|---|---|---|---|---|
+| floor pinned at 1200 MHz | 9.21 ms | 3.43 ms | 4.20 ms | 1.58 ms |
+| stock governor (idles at 160 MHz) | 19.01 ms | 11.68 ms | 4.39 ms | 2.94 ms |
+
+The stock governor does not ramp for short bursts on an idle GPU; in a game
+the GPU is busy and runs higher. The GPU's share is about 5 ms at full
+clock, and the network's 4.2 ms can overlap the game rendering the next
+frame.

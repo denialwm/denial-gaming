@@ -1,0 +1,164 @@
+#version 450
+// FSR 4 prepass: one invocation per tensor pixel, that is a 2x2 block of
+// output pixels. For each output pixel: the render color (2x2 Gaussian of
+// log-encoded texels), last frame's History reprojected along the motion
+// vector at the nearest depth (Catmull-Rom in 9 bilinear taps) and blended
+// toward the color, and Recurrent. Writes HistoryReprojected, then 7
+// features per pixel into the 2x2 stride-2 fp16 conv, int8 out.
+// Reference: fsr4/tools/prepass.py.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+float gw(float d, float s) {
+	precise float t = s * abs(d);
+	precise float v = t * t * -3.2654933929443359;
+	return exp2(v);
+}
+
+int rpos(float o, float s, float p) {
+	precise float v = (s * 0.5 + -0.5) + s * (p + o);
+	return int(roundEven(v));
+}
+
+float depth_at(int x, int y) {
+	if (x < 0 || y < 0 || x >= OW || y >= OH)
+		return 0.0;
+	return texelFetch(depth_tex, ivec2(x, y), 0).r;
+}
+
+struct CR { float b, c, w0, w12, w3, w2; };
+CR catmull_rom(float q) {
+	CR r;
+	precise float p = q + 0.5;
+	r.b = floor(p + -0.5);
+	precise float c = r.b + 0.5;
+	r.c = c;
+	precise float t = p - c;
+	precise float w0 = (((1.0 - t * 0.5) * t) + -0.5) * t;
+	precise float w2 = (((2.0 - t * 1.5) * t) + 0.5) * t;
+	precise float w3 = (t * 0.5 + -0.5) * (t * t);
+	precise float w12 = (((t * 1.5 + -2.5) * (t * t)) + 1.0) + w2;
+	r.w0 = w0; r.w2 = w2; r.w3 = w3; r.w12 = w12;
+	return r;
+}
+
+// The 8 features of one output pixel (the last one is 0), as fp16 values.
+void features(int px, int py, out float F[8]) {
+	vec4 s1 = cb[1];
+	float fx = float(px), fy = float(py);
+	precise float p94 = (s1.x * 0.5 + -0.5) + s1.x * fx;
+	precise float p95 = (s1.y * 0.5 + -0.5) + s1.y * fy;
+	precise float p98 = p94 + s1.z, p99 = p95 + s1.w;
+	int x0 = int(floor(p98)), y0 = int(floor(p99));
+
+	// Color: 2x2 Gaussian-weighted log encode.
+	precise float k125 = expo.x / cb[5].y * 150.0;
+	float wx0 = gw(float(x0) - p98, cb[0].z), wx1 = gw(float(x0 + 1) - p98, cb[0].z);
+	float wy0 = gw(float(y0) - p99, cb[0].w), wy1 = gw(float(y0 + 1) - p99, cb[0].w);
+	precise float w242 = wy0 * wx0, w243 = wy0 * wx1, w244 = wy1 * wx0, w245 = wy1 * wx1;
+	precise float w249 = (w244 + wy0 * (wx1 + wx0)) + w245;
+	vec3 e00 = enc(color_at(x0, y0), k125), e01 = enc(color_at(x0 + 1, y0), k125);
+	vec3 e10 = enc(color_at(x0, y0 + 1), k125), e11 = enc(color_at(x0 + 1, y0 + 1), k125);
+	precise vec3 col = ((((w242 * e00) + w243 * e01) + w244 * e10) + w245 * e11) / w249;
+	precise float w277 = max(max(max(w242, w243), w244), w245) * 0.1;
+
+	// Motion vector at the nearest depth (largest value) of the 3x3 render texels.
+	int xs[3] = int[](rpos(-1.0, s1.x, fx), rpos(0.0, s1.x, fx), rpos(1.0, s1.x, fx));
+	int ys[3] = int[](rpos(-1.0, s1.y, fy), rpos(0.0, s1.y, fy), rpos(1.0, s1.y, fy));
+	const ivec2 order[9] = ivec2[](ivec2(1, 1), ivec2(0, 0), ivec2(0, 1), ivec2(0, 2), ivec2(1, 0),
+				       ivec2(1, 2), ivec2(2, 0), ivec2(2, 1), ivec2(2, 2));
+	int bx = xs[1], by = ys[1];
+	float bd = depth_at(bx, by);
+	for (int k = 1; k < 9; k++) {
+		int x = xs[order[k].x], y = ys[order[k].y];
+		float d = depth_at(x, y);
+		if (d > bd) { bd = d; bx = x; by = y; }
+	}
+	vec2 m = vec2(0.0);
+	if (bx >= 0 && by >= 0 && bx < OW && by < OH)
+		m = texelFetch(mv_tex, ivec2(bx, by), 0).xy;
+	precise float m373 = cb[2].x * m.x, m374 = cb[2].y * m.y;
+	bool valid = !(isnan(m373) || isnan(m374) || isinf(m373) || isinf(m374) || m373 > 1e6 || m374 > 1e6);
+	if (!valid) { m373 = 0.0; m374 = 0.0; }
+	precise float q415 = (abs(m373) <= cb[0].x * 0.03125 ? 0.0 : m373) * float(OW) + fx;
+	precise float q416 = (abs(m374) <= cb[0].y * 0.03125 ? 0.0 : m374) * float(OH) + fy;
+	bool inside = valid && q415 >= 0.0 && q415 <= float(OW - 1) && q416 >= 0.0 && q416 <= float(OH - 1);
+
+	// Catmull-Rom history in 9 bilinear taps.
+	vec3 h = vec3(0.0);
+	vec4 r = vec4(0.0);
+	if (inside) {
+		CR X = catmull_rom(q415), Y = catmull_rom(q416);
+		precise float ux0 = (X.b + -0.5) / float(OW), ux1 = ((X.w2 / X.w12) + X.c) / float(OW), ux2 = (X.b + 2.5) / float(OW);
+		precise float vy0 = (Y.b + -0.5) / float(OH), vy1 = ((Y.w2 / Y.w12) + Y.c) / float(OH), vy2 = (Y.b + 2.5) / float(OH);
+		float ux[3] = float[](ux0, ux1, ux2), vy[3] = float[](vy0, vy1, vy2);
+		vec3 row[3];
+		for (int j = 0; j < 3; j++) {
+			vec3 a = rh(textureLod(history_tex, vec2(ux[0], vy[j]), 0.0).rgb);
+			vec3 b = rh(textureLod(history_tex, vec2(ux[1], vy[j]), 0.0).rgb);
+			vec3 c = rh(textureLod(history_tex, vec2(ux[2], vy[j]), 0.0).rgb);
+			precise vec3 v = ((b * X.w12) + a * X.w0) + c * X.w3;
+			row[j] = v;
+		}
+		precise vec3 hv = ((row[1] * Y.w12) + row[0] * Y.w0) + row[2] * Y.w3;
+		h = hv;
+		precise vec2 uv = vec2((q415 + 0.5) / float(OW), (q416 + 0.5) / float(OH));
+		r = rh(textureLod(recurrent_tex, uv, 0.0));
+	}
+	precise float k684 = expo.y / cb[5].z;
+	precise vec3 dec = max((exp2(max(h, vec3(0.0)) * 12.28870391845703125) + -1.0) * 0.006666666828095913, vec3(0.0)) / k684;
+	precise vec3 hp = valid ? enc(dec, k125) * (1.0 - w277) + w277 * col : vec3(0.0);
+	imageStore(hr_img, ivec2(px, py), vec4(hp, 0.0));
+
+	// Features.
+	precise float l734 = ((col.g * 0.7152000069618225) + col.r * 0.2125999927520752) + col.b * 0.0722000002861023;
+	precise float l739 = ((hp.g * 0.7152000069618225) + hp.r * 0.2125999927520752) + hp.b * 0.0722000002861023;
+	precise float a743 = (((col.b - l734) - hp.b) + l739) * 0.5389092564582825;
+	precise float a749 = (((col.r - l734) - hp.r) + l739) * 0.6350012421607971;
+	precise float f0 = rh(l734) * 2.0 - 1.0, f1 = rh(l739) * 2.0 - 1.0;
+	precise float f2 = sqrt(((a749 * a749) + 1e-6) + a743 * a743);
+	F[0] = rh(f0); F[1] = rh(f1); F[2] = rh(f2);
+	for (int c = 0; c < 4; c++) {
+		precise float v = r[c] * 2.0 - 1.0;
+		F[3 + c] = rh(v);
+	}
+	F[7] = 0.0;
+}
+
+// The 8 weights of output o for input pixel (dy, dx), as fp16.
+f16vec4 weights(int dy, int o, int dx, int half_) {
+	int i = (((dy * 16 + o) * 2 + dx) * 8 + half_ * 4) >> 1;
+	return f16vec4(unpackFloat2x16(pw[i]), unpackFloat2x16(pw[i + 1]));
+}
+
+void main() {
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+	if (t.x >= OW / 2 || t.y >= OH / 2)
+		return;
+	float F[4][8];
+	for (int k = 0; k < 4; k++)
+		features(2 * t.x + (k & 1), 2 * t.y + (k >> 1), F[k]);
+	uint words[4] = uint[](0u, 0u, 0u, 0u);
+	for (int o = 0; o < 16; o++) {
+		float v[4];
+		for (int k = 0; k < 4; k++) {
+			int dy = k >> 1, dx = k & 1;
+			// fp16 products (rounded to even, as the reference's), f32 sums.
+			f16vec4 lo = f16vec4(F[k][0], F[k][1], F[k][2], F[k][3]) * weights(dy, o, dx, 0);
+			f16vec4 hi = f16vec4(F[k][4], F[k][5], F[k][6], F[k][7]) * weights(dy, o, dx, 1);
+			vec4 a = vec4(lo), b = vec4(hi);
+			precise float s = (((0.0 + (a.x + a.y)) + (a.z + a.w)) + (b.x + b.y)) + (b.z + b.w);
+			v[k] = s;
+		}
+		precise float acc = (v[0] + v[1]) + (v[2] + v[3]);
+		precise float q = (acc + pbias[o]) * 64.0;
+		int b = int(clamp(roundEven(q), -128.0, 127.0));
+		words[o >> 2] |= uint(b & 0xff) << (8 * (o & 3));
+	}
+	uint base = (uint(t.y) * uint(OW / 2) + uint(t.x)) * 4u;
+	for (int i = 0; i < 4; i++)
+		tensor[base + i] = words[i];
+}

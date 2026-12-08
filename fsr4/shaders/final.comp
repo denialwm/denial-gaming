@@ -1,0 +1,67 @@
+#version 450
+// FSR 4 final pass after the network: one invocation per output pixel. The
+// network's head gives 8 values per output pixel: a tanh correlation and two
+// axis scales shape a 3x3 anisotropic Gaussian over the log-encoded render
+// color, a sigmoid weighs it against HistoryReprojected, and 4 sigmoids are
+// next frame's Recurrent. Writes History (alpha = red) and Recurrent.
+// Reference: fsr4/tools/final.py.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const float K = 0.0007044409285299479961395263671875;
+
+float sig(float v) {
+	precise float r = 1.0 / (exp2(v * -K) + 1.0);
+	return r;
+}
+
+int head_value(uint w, int k) {
+	return (k & 1) != 0 ? int(w) >> 16 : (int(w << 16) >> 16);
+}
+
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= OW || p.y >= OH)
+		return;
+	// Head channel = sub-pixel * 8 + value, sub-pixel = (y & 1) * 2 + (x & 1).
+	uint base = ((uint(p.y >> 1) * uint(OW / 2) + uint(p.x >> 1)) * 32u + uint(((p.y & 1) * 2 + (p.x & 1)) * 8)) / 2u;
+	float a[8];
+	for (int i = 0; i < 4; i++) {
+		uint w = head[base + uint(i)];
+		a[2 * i] = float(head_value(w, 0));
+		a[2 * i + 1] = float(head_value(w, 1));
+	}
+
+	// Recurrent: 4 sigmoids, fp16, stored as RGBA8 unorm.
+	imageStore(recurrent_img, p, rh(vec4(sig(a[4]), sig(a[5]), sig(a[6]), sig(a[7]))));
+
+	// Kernel shape and history weight.
+	precise float ep = exp2(a[0] * K), em = exp2(a[0] * -K);
+	precise float sx = 2.0 / (exp2(a[1] * -K) + 1.0), sy = 2.0 / (exp2(a[2] * -K) + 1.0);
+	precise float sx2 = sx * sx, sy2 = sy * sy;
+	precise float corr = (((ep - em) / (em + ep)) * 2.0) * sx * sy;
+	float alpha = sig(a[3]);
+
+	precise float qx = (cb[1].z + -0.5) + cb[1].x * (float(p.x) + 0.5);
+	precise float qy = (cb[1].w + -0.5) + cb[1].y * (float(p.y) + 0.5);
+	int rx = int(roundEven(qx)), ry = int(roundEven(qy));
+	precise float k150 = expo.x / cb[5].y * 150.0;
+	const ivec2 taps[9] = ivec2[](ivec2(0, -1), ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 0), ivec2(0, 0),
+				      ivec2(1, 0), ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1));
+	precise vec3 num = vec3(0.0);
+	precise float den = 0.0;
+	for (int k = 0; k < 9; k++) {
+		precise float dx = (float(rx + taps[k].x) - qx) * cb[0].z;
+		precise float dy = (float(ry + taps[k].y) - qy) * cb[0].w;
+		precise float e = (((dy * corr) + dx * sx2) * dx + (dy * dy) * sy2) * -3.2654933929443359;
+		float w = exp2(e);
+		num = num + enc(color_at(rx + taps[k].x, ry + taps[k].y), k150) * w;
+		den = den + w;
+	}
+	precise vec3 up = num / den;
+	vec3 hr = imageLoad(hr_img, p).rgb;
+	precise vec3 hist = hr * alpha + (1.0 - alpha) * up;
+	imageStore(history_img, p, vec4(hist, hist.r));
+}

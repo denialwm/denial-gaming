@@ -1,0 +1,10 @@
+#!/bin/bash
+# Run the FSR sample off-screen: gamescope headless, Proton directly, outside the Steam Linux Runtime container,
+# so host Vulkan layers (RenderDoc) load.
+R=$HOME/.cache/denial-gaming/dl/ffx/Samples/Upscalers/FidelityFX_FSR/dx12/x64/Release
+P=$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-12
+export STEAM_COMPAT_DATA_PATH=$HOME/.cache/denial-gaming/ffx-prefix
+export STEAM_COMPAT_CLIENT_INSTALL_PATH=$HOME/.local/share/Steam
+export SteamAppId=0 SteamGameId=0 PROTON_LOG=1 PROTON_LOG_DIR=$LOGDIR
+cd "$R"
+exec gamescope --backend headless --prefer-vk-device "$VKDEV" -W 1920 -H 1080 -w 1920 -h 1080 -- env $CHILD_ENV $LAUNCH_PREFIX "$P/proton" run ./FidelityFX_FSR.exe "$@"

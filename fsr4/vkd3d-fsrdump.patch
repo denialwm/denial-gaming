@@ -1,0 +1,754 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index c97af6a0..02b949aa 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -20,12 +20,15 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include "vkd3d_private.h"
++int vkd3d_fsrdump_pre_dispatch(struct d3d12_command_list *list, UINT x, UINT y, UINT z);
++void vkd3d_fsrdump_post_dispatch(struct d3d12_command_list *list, int idx);
+ #include "vkd3d_d3dkmt.h"
+ #include "vkd3d_swapchain_factory.h"
+ #include "vkd3d_descriptor_debug.h"
+ #include "vkd3d_timestamp_profiler.h"
+ #ifdef VKD3D_ENABLE_RENDERDOC
+ #include "vkd3d_renderdoc.h"
++
+ #endif
+ 
+ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_worker *worker, uint64_t value);
+@@ -9391,6 +9394,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
+     const VkPhysicalDeviceLimits *limits;
++    int fsrdump_idx;
+ 
+     TRACE("iface %p, x %u, y %u, z %u.\n", iface, x, y, z);
+ 
+@@ -9440,6 +9444,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
+         return;
+     }
+ 
++    fsrdump_idx = vkd3d_fsrdump_pre_dispatch(list, x, y, z);
+     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
+ 
+     if (!list->predication.fallback_enabled)
+@@ -9447,6 +9452,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
+     else
+         VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, scratch.buffer, scratch.offset));
+ 
++    vkd3d_fsrdump_post_dispatch(list, fsrdump_idx);
++
+     VKD3D_BREADCRUMB_AUX32(x);
+     VKD3D_BREADCRUMB_AUX32(y);
+     VKD3D_BREADCRUMB_AUX32(z);
+@@ -14604,6 +14611,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetDescriptorHeaps(d3d12_comman
+         struct d3d12_descriptor_heap *heap = impl_from_ID3D12DescriptorHeap(heaps[i]);
+         if (heap)
+             d3d12_command_allocator_retain_descriptor_heap(list->allocator, heap);
++        if (heap && heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++            list->fsrdump_resource_heap = heap;
+ 
+         VKD3D_BREADCRUMB_AUX64(heap->descriptor_buffer.va);
+         VKD3D_BREADCRUMB_AUX64(heap->desc.NumDescriptors);
+diff --git a/libs/vkd3d/meson.build b/libs/vkd3d/meson.build
+index 2ed3fc31..2b4f46bc 100644
+--- a/libs/vkd3d/meson.build
++++ b/libs/vkd3d/meson.build
+@@ -91,7 +91,8 @@ vkd3d_src = [
+   'swapchain.c',
+   'queue_timeline.c',
+   'address_binding_tracker.c',
+-  'workgraphs.c'
++  'workgraphs.c',
++  'fsrdump.c'
+ ]
+ 
+ if enable_renderdoc
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index b95ca815..e0df212c 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -2500,6 +2500,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_SetName(d3d12_resource_iface *if
+         resource->flags |= VKD3D_RESOURCE_RETAINED_GPU_REFERENCE;
+     }
+ 
++    vkd3d_fsrdump_set_name(resource, str);
+     return d3d12_object_SetName((ID3D12Object *)iface, str);
+ }
+ 
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 058cad17..c3fa223b 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1245,6 +1245,7 @@ static inline VkImageLayout d3d12_resource_pick_layout(const struct d3d12_resour
+ }
+ 
+ ULONG d3d12_resource_incref(struct d3d12_resource *resource);
++void vkd3d_fsrdump_set_name(struct d3d12_resource *resource, const WCHAR *name);
+ ULONG d3d12_resource_decref(struct d3d12_resource *resource);
+ 
+ HRESULT d3d12_resource_validate_heap_properties(const D3D12_RESOURCE_DESC1 *desc,
+@@ -3511,6 +3512,7 @@ struct d3d12_command_list
+     struct vkd3d_dynamic_state dynamic_state;
+     struct vkd3d_pipeline_bindings graphics_bindings;
+     struct vkd3d_pipeline_bindings compute_bindings;
++    struct d3d12_descriptor_heap *fsrdump_resource_heap; /* fsrdump: bound CBV_SRV_UAV heap */
+     enum vkd3d_pipeline_type active_pipeline_type;
+ 
+     union vkd3d_descriptor_heap_state descriptor_heap;
+diff --git a/libs/vkd3d/fsrdump.c b/libs/vkd3d/fsrdump.c
+new file mode 100644
+index 00000000..c5cdaf11
+--- /dev/null
++++ b/libs/vkd3d/fsrdump.c
+@@ -0,0 +1,626 @@
++/*
++ * fsrdump: debug-only dumper for chosen compute dispatches (Denial gaming,
++ * FSR 4 reference capture). Not for release builds.
++ *
++ * Env:
++ *   VKD3D_FSRDUMP_DIR       output directory (Windows path, e.g. Z:\tmp\dump)
++ *   VKD3D_FSRDUMP_HASHES    file, one DXBC hash (hex) as the first token per line
++ *   VKD3D_FSRDUMP_PREFIXES  comma separated resource name prefixes to snapshot
++ *   VKD3D_FSRDUMP_SKIP      matching dispatches to skip before dumping
++ *   VKD3D_FSRDUMP_COUNT     matching dispatches to dump (0: log only)
++ *
++ * Every named resource is listed in names.txt. Every matching dispatch is
++ * listed in dispatches.txt with its root arguments. For dumped dispatches,
++ * all tracked resources are copied after the dispatch (and once before the
++ * first one) into host memory, then written by a thread once the GPU is done.
++ */
++
++#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
++#include "vkd3d_private.h"
++#include <stdio.h>
++#include <windows.h>
++
++#define FSRDUMP_MAX_HASHES 4096
++#define FSRDUMP_MAX_TRACKED 512
++#define FSRDUMP_MAX_SNAPSHOTS 256
++
++struct fsrdump_tracked
++{
++    struct d3d12_resource *resource;
++    char name[128];
++};
++
++struct fsrdump_region
++{
++    int tracked; /* -1: a buffer range found through descriptors */
++    VkDeviceSize offset, size;
++    uint32_t mip, width, height, layers, row_bytes, fmt;
++    bool is_buffer;
++    char name[128];
++    VkBuffer src_buffer;
++    VkDeviceSize src_offset;
++};
++
++struct fsrdump_extra
++{
++    VkBuffer buffer;
++    VkDeviceSize offset, size;
++    VkDeviceAddress va;
++    char why[32];
++};
++
++struct fsrdump_snapshot
++{
++    char tag[64];
++    VkDevice vk_device;
++    VkBuffer buffer;
++    VkDeviceMemory memory;
++    VkDeviceSize size;
++    VkEvent event;
++    unsigned int region_count;
++    struct fsrdump_region *regions;
++};
++
++static pthread_mutex_t fsrdump_lock = PTHREAD_MUTEX_INITIALIZER;
++static int fsrdump_state; /* 0 unknown, 1 on, -1 off */
++static char fsrdump_dir[MAX_PATH];
++static uint64_t fsrdump_hashes[FSRDUMP_MAX_HASHES];
++static unsigned int fsrdump_hash_count;
++static char fsrdump_prefixes[1024];
++static unsigned int fsrdump_skip, fsrdump_count, fsrdump_seen;
++static struct fsrdump_tracked fsrdump_tracked[FSRDUMP_MAX_TRACKED];
++static unsigned int fsrdump_tracked_count;
++static struct fsrdump_snapshot fsrdump_snapshots[FSRDUMP_MAX_SNAPSHOTS];
++static unsigned int fsrdump_snapshot_count;
++static bool fsrdump_writer_started;
++static struct fsrdump_extra fsrdump_extras[256];
++static unsigned int fsrdump_extra_count;
++
++static FILE *fsrdump_open(const char *name, const char *mode)
++{
++    char path[MAX_PATH];
++    snprintf(path, sizeof(path), "%s\\%s", fsrdump_dir, name);
++    return fopen(path, mode);
++}
++
++static bool fsrdump_init_locked(void)
++{
++    char value[64], path[MAX_PATH], line[256];
++    FILE *f;
++
++    if (fsrdump_state)
++        return fsrdump_state > 0;
++    fsrdump_state = -1;
++    if (!vkd3d_get_env_var("VKD3D_FSRDUMP_DIR", fsrdump_dir, sizeof(fsrdump_dir)))
++        return false;
++    CreateDirectoryA(fsrdump_dir, NULL);
++    if (vkd3d_get_env_var("VKD3D_FSRDUMP_HASHES", path, sizeof(path)) && (f = fopen(path, "r")))
++    {
++        while (fgets(line, sizeof(line), f) && fsrdump_hash_count < FSRDUMP_MAX_HASHES)
++        {
++            unsigned long long h;
++            if (sscanf(line, "%llx", &h) == 1)
++                fsrdump_hashes[fsrdump_hash_count++] = h;
++        }
++        fclose(f);
++    }
++    vkd3d_get_env_var("VKD3D_FSRDUMP_PREFIXES", fsrdump_prefixes, sizeof(fsrdump_prefixes));
++    if (vkd3d_get_env_var("VKD3D_FSRDUMP_SKIP", value, sizeof(value)))
++        fsrdump_skip = strtoul(value, NULL, 0);
++    if (vkd3d_get_env_var("VKD3D_FSRDUMP_COUNT", value, sizeof(value)))
++        fsrdump_count = strtoul(value, NULL, 0);
++    fsrdump_state = 1;
++    if ((f = fsrdump_open("config.txt", "w")))
++    {
++        fprintf(f, "hashes %u\nprefixes %s\nskip %u\ncount %u\n",
++                fsrdump_hash_count, fsrdump_prefixes, fsrdump_skip, fsrdump_count);
++        fclose(f);
++    }
++    return true;
++}
++
++static bool fsrdump_name_matches(const char *name)
++{
++    const char *p = fsrdump_prefixes;
++    while (*p)
++    {
++        const char *end = strchr(p, ',');
++        size_t len = end ? (size_t)(end - p) : strlen(p);
++        if (len && !strncmp(name, p, len))
++            return true;
++        if (!end)
++            break;
++        p = end + 1;
++    }
++    return false;
++}
++
++void vkd3d_fsrdump_set_name(struct d3d12_resource *resource, const WCHAR *wname)
++{
++    char name[128];
++    unsigned int i;
++    FILE *f;
++
++    for (i = 0; i + 1 < sizeof(name) && wname && wname[i]; i++)
++        name[i] = wname[i] < 128 ? (char)wname[i] : '?';
++    name[i] = 0;
++
++    pthread_mutex_lock(&fsrdump_lock);
++    if (fsrdump_init_locked())
++    {
++        bool track = fsrdump_name_matches(name) && fsrdump_tracked_count < FSRDUMP_MAX_TRACKED &&
++                !(resource->flags & VKD3D_RESOURCE_RESERVED);
++        if ((f = fsrdump_open("names.txt", "a")))
++        {
++            fprintf(f, "%p %s dim %u %llux%u layers %u mips %u fmt %u heap %u va %#llx track %d\n",
++                    (void *)resource, name, resource->desc.Dimension,
++                    (unsigned long long)resource->desc.Width, resource->desc.Height,
++                    resource->desc.DepthOrArraySize, resource->desc.MipLevels, resource->desc.Format,
++                    resource->heap_properties.Type, (unsigned long long)resource->res.va, track);
++            fclose(f);
++        }
++        if (track)
++        {
++            /* A recreated context or render target reuses the name: replace it. */
++            for (i = 0; i < fsrdump_tracked_count; i++)
++                if (fsrdump_tracked[i].resource == resource ||
++                        (!strcmp(fsrdump_tracked[i].name, name) &&
++                         fsrdump_tracked[i].resource->desc.Dimension == resource->desc.Dimension))
++                    break;
++            if (i == fsrdump_tracked_count)
++                fsrdump_tracked_count++;
++            if (fsrdump_tracked[i].resource != resource)
++                d3d12_resource_incref(resource); /* Keep it alive; debug tool, leaks on purpose. */
++            fsrdump_tracked[i].resource = resource;
++            snprintf(fsrdump_tracked[i].name, sizeof(fsrdump_tracked[i].name), "%s", name);
++        }
++    }
++    pthread_mutex_unlock(&fsrdump_lock);
++}
++
++static bool fsrdump_hash_known(uint64_t hash)
++{
++    unsigned int i;
++    for (i = 0; i < fsrdump_hash_count; i++)
++        if (fsrdump_hashes[i] == hash)
++            return true;
++    return false;
++}
++
++static uint32_t fsrdump_memory_type(struct d3d12_device *device, uint32_t bits)
++{
++    const VkPhysicalDeviceMemoryProperties *props = &device->memory_properties;
++    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    uint32_t i, best = UINT32_MAX;
++
++    for (i = 0; i < props->memoryTypeCount; i++)
++    {
++        VkMemoryPropertyFlags f = props->memoryTypes[i].propertyFlags;
++        if (!(bits & (1u << i)) || (f & want) != want)
++            continue;
++        if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++            continue;
++        if (best == UINT32_MAX || (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
++            best = i;
++    }
++    return best;
++}
++
++
++static void fsrdump_add_extra(struct d3d12_device *device, VkDeviceAddress va, VkDeviceSize size, const char *why)
++{
++    const struct vkd3d_unique_resource *u;
++    unsigned int i;
++
++    if (!va || !size || fsrdump_extra_count >= ARRAY_SIZE(fsrdump_extras))
++        return;
++    if (!(u = vkd3d_va_map_deref(&device->memory_allocator.va_map, va)) || !u->vk_buffer)
++        return;
++    if (va - u->va + size > u->size)
++        size = u->size - (va - u->va);
++    if (size > 256u << 20)
++        return;
++    for (i = 0; i < fsrdump_tracked_count; i++)
++    {
++        struct d3d12_resource *r = fsrdump_tracked[i].resource;
++        if (d3d12_resource_is_buffer(r) && r->res.va && va >= r->res.va && va < r->res.va + r->desc.Width)
++            return; /* Already copied whole under its name. */
++    }
++    for (i = 0; i < fsrdump_extra_count; i++)
++        if (fsrdump_extras[i].va == va && fsrdump_extras[i].size == size)
++            return;
++    fsrdump_extras[i].buffer = u->vk_buffer;
++    fsrdump_extras[i].offset = va - u->va;
++    fsrdump_extras[i].size = size;
++    fsrdump_extras[i].va = va;
++    snprintf(fsrdump_extras[i].why, sizeof(fsrdump_extras[i].why), "%s", why);
++    fsrdump_extra_count++;
++}
++
++/* Buffers reached through the bound descriptor tables and root descriptors.
++ * Tables are scanned 64 descriptors deep: the root signature's real range
++ * sizes are not looked up, so a few unrelated buffers may come along. */
++static void fsrdump_collect_extras(struct d3d12_command_list *list, FILE *log)
++{
++    const struct vkd3d_pipeline_bindings *b = &list->compute_bindings;
++    struct d3d12_device *device = list->device;
++    struct d3d12_descriptor_heap *heap = list->fsrdump_resource_heap;
++    unsigned int t, k, inc;
++    char why[32];
++
++    fsrdump_extra_count = 0;
++    for (t = 0; t < 16; t++)
++        if (b->root_descriptor_active_mask & (1ull << t))
++        {
++            snprintf(why, sizeof(why), "root%u", t);
++            fsrdump_add_extra(device, b->root_descriptors[t].info.va, 4096, why);
++        }
++    inc = d3d12_device_get_descriptor_handle_increment_size(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    if (log)
++        fprintf(log, "  heap %p n %u cpu %#llx inc %u bindless %#x\n", (void *)heap,
++                heap ? heap->desc.NumDescriptors : 0, heap ? (unsigned long long)heap->cpu_va.ptr : 0ull,
++                inc, device->bindless_state.flags);
++    if (!heap)
++        return;
++    for (t = 0; t < 4; t++)
++    {
++        for (k = 0; k < 64 && b->descriptor_tables[t] + k < heap->desc.NumDescriptors; k++)
++        {
++            vkd3d_cpu_descriptor_va_t va = heap->cpu_va.ptr + (size_t)(b->descriptor_tables[t] + k) * inc;
++            struct d3d12_desc_split_metadata m = d3d12_desc_decode_metadata(device, va);
++            if (log && k < 3)
++                fprintf(log, "  raw t%u+%u view %p flags %#x va %#llx range %u\n", t, k, (void *)m.view,
++                        m.view ? m.view->info.flags : 0,
++                        m.view ? (unsigned long long)m.view->info.buffer.va : 0ull, m.view ? m.view->info.buffer.range : 0);
++            if (!m.view || !(m.view->info.flags & VKD3D_DESCRIPTOR_FLAG_NON_NULL))
++                continue;
++            if (log)
++                fprintf(log, "  desc t%u+%u flags %#x", t, k, m.view->info.flags);
++            if (m.view->info.flags & VKD3D_DESCRIPTOR_FLAG_BUFFER_VA_RANGE)
++            {
++                if (log)
++                    fprintf(log, " va %#llx range %u fmt %u", (unsigned long long)m.view->info.buffer.va,
++                            m.view->info.buffer.range, m.view->info.buffer.dxgi_format);
++                snprintf(why, sizeof(why), "t%u_%u", t, k);
++                fsrdump_add_extra(device, m.view->info.buffer.va, m.view->info.buffer.range, why);
++            }
++            else if (m.view->info.flags & VKD3D_DESCRIPTOR_FLAG_IMAGE_VIEW)
++            {
++                if (log)
++                    fprintf(log, " image fmt %u mip %u", m.view->info.image.dxgi_format, m.view->info.image.mip_slice);
++            }
++            if (log)
++                fprintf(log, "\n");
++        }
++    }
++}
++
++static void fsrdump_snapshot(struct d3d12_command_list *list, const char *tag)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkDevice vk_device = list->device->vk_device;
++    VkCommandBuffer cmd = list->cmd.vk_command_buffer;
++    struct fsrdump_snapshot *snap;
++    VkMemoryRequirements reqs;
++    VkBufferCreateInfo buffer_info;
++    VkMemoryAllocateInfo alloc_info;
++    VkEventCreateInfo event_info;
++    VkMemoryBarrier2 barrier;
++    VkDependencyInfo dep;
++    VkDeviceSize offset = 0;
++    unsigned int i, n = 0;
++    uint32_t mip;
++
++    if (fsrdump_snapshot_count >= FSRDUMP_MAX_SNAPSHOTS)
++        return;
++    snap = &fsrdump_snapshots[fsrdump_snapshot_count];
++    memset(snap, 0, sizeof(*snap));
++    snprintf(snap->tag, sizeof(snap->tag), "%s", tag);
++    snap->vk_device = vk_device;
++    snap->regions = vkd3d_calloc(FSRDUMP_MAX_TRACKED * 16, sizeof(*snap->regions));
++
++    /* Lay out every tracked resource: buffers whole, images every mip of the
++     * first aspect (depth for depth formats), all array layers. */
++    for (i = 0; i < fsrdump_tracked_count; i++)
++    {
++        struct d3d12_resource *r = fsrdump_tracked[i].resource;
++        if (d3d12_resource_is_buffer(r))
++        {
++            struct fsrdump_region *g = &snap->regions[n++];
++            g->tracked = i;
++            g->is_buffer = true;
++            g->fmt = r->desc.Format;
++            snprintf(g->name, sizeof(g->name), "%s", fsrdump_tracked[i].name);
++            g->offset = offset;
++            g->size = r->desc.Width;
++            g->width = r->desc.Width;
++            g->height = g->layers = 1;
++            offset = align(offset + g->size, 256);
++        }
++        else if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && r->format &&
++                (r->common_layout == VK_IMAGE_LAYOUT_GENERAL ||
++                 r->common_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))
++        {
++            const struct vkd3d_format *fmt = r->format;
++            for (mip = 0; mip < r->desc.MipLevels && n < FSRDUMP_MAX_TRACKED * 16; mip++)
++            {
++                struct fsrdump_region *g = &snap->regions[n++];
++                uint32_t w = (r->desc.Width >> mip ? (uint32_t)(r->desc.Width >> mip) : 1u);
++                uint32_t h = (r->desc.Height >> mip ? r->desc.Height >> mip : 1u);
++                uint32_t texel = (fmt->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) ? 4 : fmt->byte_count * fmt->block_byte_count;
++                uint32_t bw = fmt->block_width ? fmt->block_width : 1, bh = fmt->block_height ? fmt->block_height : 1;
++                g->tracked = i;
++                g->fmt = r->desc.Format;
++                snprintf(g->name, sizeof(g->name), "%s", fsrdump_tracked[i].name);
++                g->mip = mip;
++                g->width = w;
++                g->height = h;
++                g->layers = r->desc.DepthOrArraySize;
++                g->row_bytes = ((w + bw - 1) / bw) * texel;
++                g->offset = offset;
++                g->size = (VkDeviceSize)g->row_bytes * ((h + bh - 1) / bh) * g->layers;
++                offset = align(offset + g->size, 256);
++            }
++        }
++    }
++    for (i = 0; i < fsrdump_extra_count && n < FSRDUMP_MAX_TRACKED * 16; i++)
++    {
++        struct fsrdump_region *g = &snap->regions[n++];
++        struct fsrdump_extra *e = &fsrdump_extras[i];
++        g->tracked = -1;
++        g->is_buffer = true;
++        snprintf(g->name, sizeof(g->name), "va_%llx_%s", (unsigned long long)e->va, e->why);
++        g->src_buffer = e->buffer;
++        g->src_offset = e->offset;
++        g->offset = offset;
++        g->size = e->size;
++        g->width = (uint32_t)e->size;
++        g->height = g->layers = 1;
++        offset = align(offset + g->size, 256);
++    }
++    if (!offset)
++    {
++        vkd3d_free(snap->regions);
++        return;
++    }
++
++    memset(&buffer_info, 0, sizeof(buffer_info));
++    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++    buffer_info.size = offset;
++    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++    if (VK_CALL(vkCreateBuffer(vk_device, &buffer_info, NULL, &snap->buffer)) != VK_SUCCESS)
++        goto fail;
++    VK_CALL(vkGetBufferMemoryRequirements(vk_device, snap->buffer, &reqs));
++    memset(&alloc_info, 0, sizeof(alloc_info));
++    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++    alloc_info.allocationSize = reqs.size;
++    alloc_info.memoryTypeIndex = fsrdump_memory_type(list->device, reqs.memoryTypeBits);
++    if (alloc_info.memoryTypeIndex == UINT32_MAX ||
++            VK_CALL(vkAllocateMemory(vk_device, &alloc_info, NULL, &snap->memory)) != VK_SUCCESS)
++        goto fail;
++    {
++        VkBindBufferMemoryInfo bind;
++        memset(&bind, 0, sizeof(bind));
++        bind.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
++        bind.buffer = snap->buffer;
++        bind.memory = snap->memory;
++        VK_CALL(vkBindBufferMemory2(vk_device, 1, &bind));
++    }
++    memset(&event_info, 0, sizeof(event_info));
++    event_info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
++    VK_CALL(vkCreateEvent(vk_device, &event_info, NULL, &snap->event));
++    snap->size = offset;
++    snap->region_count = n;
++
++    memset(&barrier, 0, sizeof(barrier));
++    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
++    memset(&dep, 0, sizeof(dep));
++    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++    dep.memoryBarrierCount = 1;
++    dep.pMemoryBarriers = &barrier;
++    VK_CALL(vkCmdPipelineBarrier2(cmd, &dep));
++
++    for (i = 0; i < n; i++)
++    {
++        struct fsrdump_region *g = &snap->regions[i];
++        struct d3d12_resource *r = g->tracked >= 0 ? fsrdump_tracked[g->tracked].resource : NULL;
++        if (g->is_buffer)
++        {
++            VkBufferCopy2 copy;
++            VkCopyBufferInfo2 info;
++            memset(&copy, 0, sizeof(copy));
++            copy.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++            copy.srcOffset = r ? r->mem.offset : g->src_offset;
++            copy.dstOffset = g->offset;
++            copy.size = g->size;
++            memset(&info, 0, sizeof(info));
++            info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
++            info.srcBuffer = r ? r->res.vk_buffer : g->src_buffer;
++            info.dstBuffer = snap->buffer;
++            info.regionCount = 1;
++            info.pRegions = &copy;
++            VK_CALL(vkCmdCopyBuffer2(cmd, &info));
++        }
++        else
++        {
++            VkBufferImageCopy2 copy;
++            VkCopyImageToBufferInfo2 info;
++            memset(&copy, 0, sizeof(copy));
++            copy.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
++            copy.bufferOffset = g->offset;
++            copy.imageSubresource.aspectMask = (r->format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) ?
++                    VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
++            copy.imageSubresource.mipLevel = g->mip;
++            copy.imageSubresource.layerCount = g->layers;
++            copy.imageExtent.width = g->width;
++            copy.imageExtent.height = g->height;
++            copy.imageExtent.depth = 1;
++            memset(&info, 0, sizeof(info));
++            info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2;
++            info.srcImage = r->res.vk_image;
++            info.srcImageLayout = r->common_layout;
++            info.dstBuffer = snap->buffer;
++            info.regionCount = 1;
++            info.pRegions = &copy;
++            VK_CALL(vkCmdCopyImageToBuffer2(cmd, &info));
++        }
++    }
++
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++    VK_CALL(vkCmdPipelineBarrier2(cmd, &dep));
++    /* Event signalled after the copies; the host polls it. */
++    VK_CALL(vkCmdSetEvent2(cmd, snap->event, &dep));
++    fsrdump_snapshot_count++;
++    return;
++
++fail:
++    ERR("fsrdump: snapshot %s of %llu bytes failed.\n", tag, (unsigned long long)offset);
++    if (snap->buffer)
++        VK_CALL(vkDestroyBuffer(vk_device, snap->buffer, NULL));
++    vkd3d_free(snap->regions);
++    memset(snap, 0, sizeof(*snap));
++}
++
++static void *fsrdump_writer(void *arg)
++{
++    struct d3d12_device *device = arg;
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    unsigned int s, i, waited;
++    FILE *index, *f;
++
++    index = fsrdump_open("snapshots.txt", "w");
++    for (s = 0; s < fsrdump_snapshot_count; s++)
++    {
++        struct fsrdump_snapshot *snap = &fsrdump_snapshots[s];
++        char dir[MAX_PATH], name[MAX_PATH];
++        uint8_t *data;
++
++        for (waited = 0; waited < 120000; waited += 10)
++        {
++            if (VK_CALL(vkGetEventStatus(snap->vk_device, snap->event)) == VK_EVENT_SET)
++                break;
++            Sleep(10);
++        }
++        if (waited >= 120000)
++        {
++            if (index)
++                fprintf(index, "%s timeout\n", snap->tag);
++            continue;
++        }
++        if (VK_CALL(vkMapMemory(snap->vk_device, snap->memory, 0, VK_WHOLE_SIZE, 0, (void **)&data)) != VK_SUCCESS)
++            continue;
++        snprintf(dir, sizeof(dir), "%s\\%s", fsrdump_dir, snap->tag);
++        CreateDirectoryA(dir, NULL);
++        for (i = 0; i < snap->region_count; i++)
++        {
++            struct fsrdump_region *g = &snap->regions[i];
++            snprintf(name, sizeof(name), "%s\\%s.%u.mip%u.bin", dir, g->name, i, g->mip);
++            if ((f = fopen(name, "wb")))
++            {
++                fwrite(data + g->offset, 1, g->size, f);
++                fclose(f);
++            }
++            if (index)
++                fprintf(index, "%s %s.%u mip %u %ux%u layers %u row %u size %llu fmt %u buffer %d\n",
++                        snap->tag, g->name, i, g->mip, g->width, g->height, g->layers, g->row_bytes,
++                        (unsigned long long)g->size, g->fmt, g->is_buffer);
++        }
++        VK_CALL(vkUnmapMemory(snap->vk_device, snap->memory));
++        if (index)
++            fflush(index);
++    }
++    if (index)
++    {
++        fprintf(index, "done\n");
++        fclose(index);
++    }
++    return NULL;
++}
++
++static void fsrdump_log_dispatch(struct d3d12_command_list *list, unsigned int idx, uint64_t hash,
++        UINT x, UINT y, UINT z, bool dumped)
++{
++    const struct vkd3d_pipeline_bindings *b = &list->compute_bindings;
++    unsigned int i;
++    FILE *f;
++
++    if (!(f = fsrdump_open("dispatches.txt", "a")))
++        return;
++    fprintf(f, "%u %016llx %u %u %u dumped %d list %p\n", idx, (unsigned long long)hash, x, y, z, dumped, (void *)list);
++    fprintf(f, "  tables");
++    for (i = 0; i < 16; i++)
++        fprintf(f, " %u", b->descriptor_tables[i]);
++    fprintf(f, "\n  rootconst");
++    for (i = 0; i < 32; i++)
++        fprintf(f, " %08x", b->root_constants[i]);
++    fprintf(f, "\n  rootdesc active %#llx", (unsigned long long)b->root_descriptor_active_mask);
++    for (i = 0; i < 16; i++)
++        if (b->root_descriptor_active_mask & (1ull << i))
++            fprintf(f, " [%u] type %u va %#llx", i, b->root_descriptors[i].vk_descriptor_type,
++                    (unsigned long long)b->root_descriptors[i].info.va);
++    fprintf(f, "\n");
++    fclose(f);
++}
++
++/* Returns the dispatch index when the dispatch is to be dumped, else -1. */
++int vkd3d_fsrdump_pre_dispatch(struct d3d12_command_list *list, UINT x, UINT y, UINT z)
++{
++    uint64_t hash;
++    int idx = -1;
++    bool dump;
++
++    if (fsrdump_state < 0 || !list->state || !d3d12_pipeline_state_is_compute(list->state))
++        return -1;
++    hash = list->state->compute.code.meta.hash;
++
++    pthread_mutex_lock(&fsrdump_lock);
++    if (fsrdump_init_locked() && fsrdump_hash_known(hash))
++    {
++        unsigned int n = fsrdump_seen++;
++        dump = fsrdump_count && n >= fsrdump_skip && n < fsrdump_skip + fsrdump_count;
++        if (n < fsrdump_skip + fsrdump_count + 64)
++            fsrdump_log_dispatch(list, n, hash, x, y, z, dump);
++        if (dump)
++        {
++            char tag[64];
++            FILE *log = fsrdump_open("dispatches.txt", "a");
++            fsrdump_collect_extras(list, log);
++            if (log)
++                fclose(log);
++            if (n == fsrdump_skip)
++            {
++                snprintf(tag, sizeof(tag), "%04u_before", n);
++                fsrdump_snapshot(list, tag);
++            }
++            idx = n;
++        }
++    }
++    pthread_mutex_unlock(&fsrdump_lock);
++    return idx;
++}
++
++void vkd3d_fsrdump_post_dispatch(struct d3d12_command_list *list, int idx)
++{
++    char tag[64];
++
++    if (idx < 0)
++        return;
++    pthread_mutex_lock(&fsrdump_lock);
++    snprintf(tag, sizeof(tag), "%04u_%016llx", idx,
++            (unsigned long long)list->state->compute.code.meta.hash);
++    fsrdump_snapshot(list, tag);
++    if ((unsigned int)idx + 1 == fsrdump_skip + fsrdump_count && !fsrdump_writer_started)
++    {
++        pthread_t thread;
++        fsrdump_writer_started = true;
++        pthread_create(&thread, NULL, fsrdump_writer, list->device);
++    }
++    pthread_mutex_unlock(&fsrdump_lock);
++}
+diff --git a/build-dump-win64.txt b/build-dump-win64.txt
+new file mode 100644
+index 00000000..21593954
+--- /dev/null
++++ b/build-dump-win64.txt
+@@ -0,0 +1,16 @@
++[binaries]
++c = 'LLVM_MINGW/bin/x86_64-w64-mingw32-clang'
++cpp = 'LLVM_MINGW/bin/x86_64-w64-mingw32-clang++'
++ar = 'LLVM_MINGW/bin/x86_64-w64-mingw32-ar'
++strip = 'LLVM_MINGW/bin/x86_64-w64-mingw32-strip'
++widl = 'LLVM_MINGW/bin/aarch64-w64-mingw32-widl'
++windres = 'LLVM_MINGW/bin/x86_64-w64-mingw32-windres'
++
++[properties]
++needs_exe_wrapper = true
++
++[host_machine]
++system = 'windows'
++cpu_family = 'x86_64'
++cpu = 'x86_64'
++endian = 'little'
