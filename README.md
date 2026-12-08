@@ -21,8 +21,18 @@ them as native code. `denial-wine-prefix` links them, so a package update
 reaches every prefix; run it again after installing or removing one.
 
 On the Pad 4, AMD's FidelityFX FSR sample (v2.3.0, DX12, Sponza) runs with
-FSR 3.1.5 upscaling and frame generation: 2261x1552 to 3392x2328, GPU
-61 ms, CPU 105 ms per frame, 9 rendered and 19 shown frames per second.
+FSR 3.1.5 upscaling and frame generation. Its benchmark mode
+(`-benchmark duration=300 path=DIR`, 300 frames):
+
+| Display | Render | Rendered fps | CPU work | Waiting in present | Biggest GPU passes |
+|---|---|---|---|---|---|
+| 3392x2328 (panel) | 2261x1552 | 9.3 | 8.0 ms | 98 ms | lighting 17.5, G-buffer 14.7, FSR 14.1, shadows 13.9 ms |
+| 1280x698 (virtual desktop) | 853x465 | 30.0 | 5.5 ms | 28 ms | shadows 10.9, G-buffer 5.6 ms; FSR 1.5 ms |
+
+The GPU sets the pace; at 1280x698 the sample's own 60 fps display limit
+does (30 rendered + 30 generated). The main thread still shows 100 % of a
+core: it busy-waits in present, crossing into native code each time.
+`FEX_HOSTFEATURES=disableafp` changed nothing measurable.
 
 Planned: 32-bit (i386) in `denial-wine`, a Steam
 installer that fetches Valve's own ARM64 client, an upscaler, and
