@@ -14,11 +14,17 @@ are at their best on [Denial](https://github.com/denialwm/denial).
 | `denial-dxvk` | [DXVK](https://github.com/doitsujin/dxvk) 3.2, Direct3D 8 to 11 on Vulkan, ARM64X DLLs in `/usr/lib/dxvk/arm64x` | D3D11 test on the Pad 4: 119 fps at 120 Hz |
 | `denial-vkd3d-proton` | [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) 3.2, Direct3D 12 on Vulkan, ARM64X DLLs in `/usr/lib/vkd3d-proton/arm64x` | D3D12 test on the Pad 4: feature level 12_0, shader model 6.6, 119 fps |
 
-ARM64X DLLs hold ARM64 and ARM64EC code in one file: an x86-64 game calls
-them as native code. For now a prefix takes them by copying them into its
-system32 with native overrides; see `tests/README.md`.
+| `denial-gaming` | All of the above, and `denial-wine-prefix [PREFIX]`: creates a prefix or updates one, links the Direct3D DLLs into its system32 and makes Wine prefer them | Fresh prefix in 16 s on the Pad 4 |
 
-Planned: 32-bit (i386) in `denial-wine`, a prefix setup tool, a Steam
+ARM64X DLLs hold ARM64 and ARM64EC code in one file: an x86-64 game calls
+them as native code. `denial-wine-prefix` links them, so a package update
+reaches every prefix; run it again after installing or removing one.
+
+On the Pad 4, AMD's FidelityFX FSR sample (v2.3.0, DX12, Sponza) runs with
+FSR 3.1.5 upscaling and frame generation: 2261x1552 to 3392x2328, GPU
+61 ms, CPU 105 ms per frame, 9 rendered and 19 shown frames per second.
+
+Planned: 32-bit (i386) in `denial-wine`, a Steam
 installer that fetches Valve's own ARM64 client, an upscaler, and
 `denial-gaming`, the package that pulls them in.
 

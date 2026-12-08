@@ -1,0 +1,16 @@
+# PC games on aarch64: everything in one package, and denial-wine-prefix,
+# which makes a Wine prefix ready for them. Build: tools/pack denial-gaming
+pkgname=denial-gaming
+pkgver=0.1
+pkgrel=1
+pkgdesc="Windows games on aarch64 Linux: FEX, Wine, DXVK and vkd3d-proton"
+url="https://github.com/denialwm/denial-gaming"
+arch=(any)
+license=(MIT)
+depends=(denial-fex denial-fex-wine denial-wine denial-dxvk denial-vkd3d-proton)
+source=(denial-wine-prefix)
+sha256sums=(SKIP)
+
+package() {
+  install -Dm755 -t "$pkgdir/usr/bin" denial-wine-prefix
+}

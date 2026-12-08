@@ -1,0 +1,45 @@
+#!/bin/sh
+# Make a Wine prefix ready for games, or bring one up to date after an update.
+#   denial-wine-prefix [PREFIX]     (default: $WINEPREFIX, else ~/.wine)
+#
+# Creates the prefix when it is missing, then links the Direct3D DLLs of
+# denial-dxvk (8 to 11) and denial-vkd3d-proton (12) into its system32 and
+# makes Wine prefer them. Links, not copies: a package update reaches every
+# prefix. A package that is not installed is skipped, and its DLLs go back to
+# Wine's own. Safe to run again.
+set -eu
+prefix=${1:-${WINEPREFIX:-$HOME/.wine}}
+export WINEPREFIX="$prefix" WINEDEBUG=-all
+
+if [ ! -f "$prefix/system.reg" ]; then
+  echo "creating $prefix"
+  # No window: the setup needs no display.
+  DISPLAY= WAYLAND_DISPLAY= wineboot -i
+  wineserver -w
+fi
+
+system32=$prefix/drive_c/windows/system32
+removed=
+reg=$(mktemp)
+trap 'rm -f "$reg"' EXIT
+printf 'Windows Registry Editor Version 5.00\n\n[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\n' > "$reg"
+for dir in /usr/lib/dxvk/arm64x /usr/lib/vkd3d-proton/arm64x; do
+  case $dir in
+    /usr/lib/dxvk/*) dlls="d3d8 d3d9 d3d10core d3d11 dxgi" ;;
+    *) dlls="d3d12 d3d12core" ;;
+  esac
+  for dll in $dlls; do
+    if [ -f "$dir/$dll.dll" ]; then
+      ln -sfn "$dir/$dll.dll" "$system32/$dll.dll"
+      printf '"%s"="native"\n' "$dll" >> "$reg"
+    else
+      # Not installed: wineboot -u below puts Wine's own DLL back.
+      if [ -L "$system32/$dll.dll" ]; then rm -f "$system32/$dll.dll"; removed=1; fi
+      printf '"%s"=-\n' "$dll" >> "$reg"
+    fi
+  done
+done
+wine regedit /S "$reg"
+wineserver -w
+if [ -n "$removed" ]; then DISPLAY= WAYLAND_DISPLAY= wineboot -u; wineserver -w; fi
+echo "ready: $prefix"
