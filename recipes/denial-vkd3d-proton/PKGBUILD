@@ -1,0 +1,39 @@
+# vkd3d-proton, Direct3D 12 on Vulkan, as ARM64X DLLs for denial-wine:
+# one file with ARM64 and ARM64EC code, so x86-64 programs under FEX call
+# native code. Upstream's own build-arm64x.txt, with llvm-mingw
+# (tools/llvm-mingw). Build: tools/pack denial-vkd3d-proton
+#
+# The DLLs go to /usr/lib/vkd3d-proton/arm64x; a Wine prefix takes them into
+# system32 as native overrides.
+pkgname=denial-vkd3d-proton
+pkgver=3.2
+pkgrel=1
+pkgdesc="Direct3D 12 on Vulkan for denial-wine (ARM64X)"
+url="https://github.com/HansKristian-Work/vkd3d-proton"
+arch=(aarch64)
+license=(LGPL-2.1-or-later)
+depends=(denial-wine)
+makedepends=(meson ninja glslang git ccache python)
+options=(!strip !debug !lto)
+source=("vkd3d-proton::git+https://github.com/HansKristian-Work/vkd3d-proton.git#tag=v$pkgver")
+sha256sums=(SKIP)
+. "$startdir/../../cross.sh"
+
+prepare() {
+  # Submodules (headers, dxil-spirv) pinned by the tag.
+  git -C vkd3d-proton submodule update --init --recursive --depth 1
+}
+
+build() {
+  PATH=$llvm_mingw/bin:$PATH meson setup vkd3d-proton build \
+    --cross-file vkd3d-proton/build-arm64x.txt \
+    --buildtype release --prefix /usr/lib/vkd3d-proton \
+    --bindir arm64x --libdir arm64x --strip
+  PATH=$llvm_mingw/bin:$PATH meson compile -C build
+}
+
+package() {
+  PATH=$llvm_mingw/bin:$PATH meson install -C build --destdir "$pkgdir" --no-rebuild
+  find "$pkgdir" -name '*.a' -delete
+  install -Dm644 vkd3d-proton/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

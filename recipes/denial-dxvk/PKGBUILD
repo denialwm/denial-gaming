@@ -1,0 +1,39 @@
+# DXVK, Direct3D 8, 9, 10 and 11 on Vulkan, as ARM64X DLLs for denial-wine:
+# one file with ARM64 and ARM64EC code, so x86-64 programs under FEX call
+# native code. Upstream's own build-arm64x.txt, with llvm-mingw
+# (tools/llvm-mingw). Build: tools/pack denial-dxvk
+#
+# The DLLs go to /usr/lib/dxvk/arm64x; a Wine prefix takes them into
+# system32 as native overrides.
+pkgname=denial-dxvk
+pkgver=3.2
+pkgrel=1
+pkgdesc="Direct3D 8, 9, 10 and 11 on Vulkan for denial-wine (ARM64X)"
+url="https://github.com/doitsujin/dxvk"
+arch=(aarch64)
+license=(Zlib)
+depends=(denial-wine)
+makedepends=(meson ninja glslang git ccache)
+options=(!strip !debug !lto)
+source=("dxvk::git+https://github.com/doitsujin/dxvk.git#tag=v$pkgver")
+sha256sums=(SKIP)
+. "$startdir/../../cross.sh"
+
+prepare() {
+  # Submodules (headers, libdisplay-info, dxbc-spirv) pinned by the tag.
+  git -C dxvk submodule update --init --recursive --depth 1
+}
+
+build() {
+  PATH=$llvm_mingw/bin:$PATH meson setup dxvk build \
+    --cross-file dxvk/build-arm64x.txt \
+    --buildtype release --prefix /usr/lib/dxvk \
+    --bindir arm64x --libdir arm64x --strip
+  PATH=$llvm_mingw/bin:$PATH meson compile -C build
+}
+
+package() {
+  PATH=$llvm_mingw/bin:$PATH meson install -C build --destdir "$pkgdir" --no-rebuild
+  find "$pkgdir" -name '*.a' -delete
+  install -Dm644 dxvk/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
