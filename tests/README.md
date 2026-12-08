@@ -1,6 +1,6 @@
 # Tests
 
-Small x86-64 programs that check one layer each, built on this computer with
+Small programs that check one layer each, built on this computer with
 llvm-mingw (`tools/llvm-mingw`) or gcc.
 
 | Program | Checks | Build |
@@ -8,8 +8,43 @@ llvm-mingw (`tools/llvm-mingw`) or gcc.
 | `cpu/bench.c` | FEX on Linux: x86-64 ELF through binfmt_misc | `gcc -O2 -static` |
 | `cpu/winbench.c` | FEX in Wine (ARM64EC); build it for aarch64 too to compare | `x86_64-w64-mingw32-clang -O2` |
 | `d3d/d3d11test.cpp` | DXVK: device, swapchain, clears for 5 s, prints adapter and fps | `x86_64-w64-mingw32-clang++ -O2 -static d3d11test.cpp -ld3d11 -ldxgi` |
+| `npu/qnn-conv.c` | The Hexagon NPU through QNN: FP16 3x3 convolutions (16 channels), LAYERS chained in one graph, against a CPU reference. aarch64 | see below |
 | `d3d/d3d12test.cpp` | vkd3d-proton: the same on D3D12, plus feature level and shader model | `x86_64-w64-mingw32-clang++ -O2 -static d3d12test.cpp -ld3d12 -ldxgi -ldxguid` |
 
 Every program prints the same prime count and hash on every architecture.
 The D3D tests need the DLLs of denial-dxvk and denial-vkd3d-proton in the
 prefix's system32 and `WINEDLLOVERRIDES="d3d11,dxgi,d3d10core,d3d9,d3d8,d3d12,d3d12core=n"`.
+
+## NPU
+
+`npu/qnn-conv.c` is our own code; it only includes the public headers of
+Qualcomm's AI Runtime SDK (QAIRT), which nobody may redistribute on its own:
+keep the SDK out of every repository, in `~/.cache/denial-gaming/qairt`.
+The phone needs the `fastrpc` package (Phonewave) and its CDSP running.
+
+    Q=~/.cache/denial-gaming/qairt/qairt/2.44.0.260225
+    S=/mnt/development/denial-os/cross/alarm-sysroot
+    aarch64-linux-gnu-gcc -O2 --sysroot=$S -isystem $S/usr/include -I$Q/include/QNN \
+      -B$S/usr/lib -L$S/usr/lib npu/qnn-conv.c -o qnn-conv -ldl -lm
+
+On the phone, a folder with `qnn-conv` and, from `$Q/lib/aarch64-oe-linux-gcc11.2`,
+`libQnnHtp.so libQnnHtpPrepare.so libQnnHtpV81Stub.so libQnnSystem.so`, and a
+`dsp/` subfolder with `$Q/lib/hexagon-v81/unsigned/*` (it has its own
+libQnnSystem.so, so never the same folder). As root or a member of `fastrpc`:
+
+    LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH="$PWD/dsp;/usr/lib/rfsa/adsp" \
+      ./qnn-conv libQnnHtp.so HEIGHT WIDTH RUNS LAYERS
+
+Pad 4 (v81), 2026-12-08, every output within FP16 tolerance of the CPU:
+
+| Size | Layers | NPU per run | Note |
+|---|---|---|---|
+| 256x256 | 1 | 1.58 ms | |
+| 256x256 | 8 | 3.69 ms | |
+| 1280x720 | 1 | 14.8 ms | about 10 ms of it copies 59 MB in and out |
+| 1280x720 | 8 | 44.2 ms | 4.2 ms per extra layer on the NPU, about 0.42 TMAC/s FP16 |
+| 1920x1080 | 1 | 30.7 ms | |
+
+A full-resolution FP16 network is too slow for a frame budget: an upscaler
+needs INT8, most layers at a lower resolution than the output, and
+dma-buf memory handles instead of copied client buffers.
