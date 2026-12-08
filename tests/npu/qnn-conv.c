@@ -2,12 +2,15 @@
 // against the CPU. The layer an image upscaler is built from: NHWC, 16 to
 // 16 channels, stride 1, same padding, LAYERS of them chained in one graph so
 // the middle layers stay on the NPU.
-//   qnn-conv fp16|int8 [HEIGHT WIDTH] [RUNS] [LAYERS] [copy|dmabuf]
+//   qnn-conv fp16|int8 [HEIGHT WIDTH] [RUNS] [LAYERS] [copy|dmabuf] [default|burst|poll]
 // copy hands QNN client buffers, which it copies to the NPU on every run.
 // dmabuf allocates the input and output from /dev/dma_heap/system, as a GPU
 // frame would be, registers them with FastRPC (libcdsprpc's
 // remote_register_buf, as for any buffer it did not allocate) and with QNN
 // as shared buffers: the NPU reads and writes them in place.
+// burst votes the HTP's clocks and bus to their maximum and keeps it awake
+// between calls; poll adds FastRPC polling, a CPU core spinning for each
+// answer instead of sleeping on it. default leaves QNN's own vote.
 // fp16: half floats throughout; passes when every output is within FP16
 // tolerance of the CPU's. int8: 8-bit activations (zero point 128) and
 // weights (symmetric), 32-bit biases, requantized after every layer. The CPU
@@ -30,6 +33,7 @@
 
 #include "QnnInterface.h"
 #include "QnnMem.h"
+#include "HTP/QnnHtpDevice.h"
 #include "QnnTypes.h"
 #include "QnnOpDef.h"
 
@@ -165,6 +169,45 @@ static Qnn_MemHandle_t mem_register(Qnn_ContextHandle_t ctx, int fd, void *map, 
 	return h;
 }
 
+// Votes the HTP to its maximum clocks and keeps it from sleeping; with poll,
+// FastRPC also spins for each answer.
+static void power_vote(int poll) {
+	QnnDevice_Infrastructure_t infra = NULL;
+	check(q.deviceGetInfrastructure(&infra), "deviceGetInfrastructure");
+	QnnHtpDevice_PerfInfrastructure_t perf = ((QnnHtpDevice_Infrastructure_t *)infra)->perfInfra;
+	uint32_t id;
+	check(perf.createPowerConfigId(0, 0, &id), "createPowerConfigId");
+	QnnHtpPerfInfrastructure_PowerConfig_t dcvs;
+	memset(&dcvs, 0, sizeof dcvs);
+	dcvs.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3;
+	QnnHtpPerfInfrastructure_DcvsV3_t *v = &dcvs.dcvsV3Config;
+	v->contextId = id;
+	v->setDcvsEnable = 1;
+	v->dcvsEnable = 0;
+	v->powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+	v->setSleepLatency = 1;
+	v->sleepLatency = 40;
+	v->setSleepDisable = 1;
+	v->sleepDisable = 1;
+	v->setBusParams = 1;
+	v->busVoltageCornerMin = v->busVoltageCornerTarget = v->busVoltageCornerMax =
+		DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+	v->setCoreParams = 1;
+	v->coreVoltageCornerMin = v->coreVoltageCornerTarget = v->coreVoltageCornerMax =
+		DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+	QnnHtpPerfInfrastructure_PowerConfig_t latency;
+	memset(&latency, 0, sizeof latency);
+	latency.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+	latency.rpcControlLatencyConfig = 100;
+	QnnHtpPerfInfrastructure_PowerConfig_t polling;
+	memset(&polling, 0, sizeof polling);
+	polling.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+	polling.rpcPollingTimeConfig = 9999;
+	const QnnHtpPerfInfrastructure_PowerConfig_t *configs[] = {&dcvs, &latency,
+								     poll ? &polling : NULL, NULL};
+	check(perf.setPowerConfig(id, configs), "setPowerConfig");
+}
+
 // One reference layer in float: same padding, NHWC, weights [ky][kx][in][out].
 static void conv_ref(const float *in, float *out, const float *w, const float *b, uint32_t H,
 		     uint32_t W) {
@@ -198,6 +241,7 @@ int main(int argc, char **argv) {
 	if (layers < 1 || layers > MAX_LAYERS)
 		layers = 1;
 	int dmabuf = argc > 6 && !strcmp(argv[6], "dmabuf");
+	const char *power = argc > 7 ? argv[7] : "default";
 
 	void *so = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL);
 	if (!so) {
@@ -219,6 +263,8 @@ int main(int argc, char **argv) {
 	Qnn_DeviceHandle_t dev = NULL;
 	if (q.deviceCreate && q.deviceCreate(log, NULL, &dev) != QNN_SUCCESS)
 		dev = NULL;
+	if (strcmp(power, "default"))
+		power_vote(!strcmp(power, "poll"));
 	Qnn_ContextHandle_t ctx;
 	check(q.contextCreate(be, dev, NULL, &ctx), "contextCreate");
 	Qnn_GraphHandle_t g;
@@ -395,8 +441,8 @@ int main(int argc, char **argv) {
 		sumerr += e;
 	}
 	double macs = (double)H * W * C * C * K * K * layers;
-	printf("%s %s %ux%u, %d channels, %d layers: NPU %.3f ms (%.1f GMAC/s), CPU reference %.1f ms (one core, scalar)\n",
-	       argv[1], dmabuf ? "dmabuf" : "copy", H, W, C, layers, npu * 1e3, macs / npu / 1e9, cpu * 1e3);
+	printf("%s %s %s %ux%u, %d channels, %d layers: NPU %.3f ms (%.1f GMAC/s), CPU reference %.1f ms (one core, scalar)\n",
+	       argv[1], dmabuf ? "dmabuf" : "copy", power, H, W, C, layers, npu * 1e3, macs / npu / 1e9, cpu * 1e3);
 	printf("against the CPU %s chain: max %.5f%s, mean %.6f, %zu of %zu beyond %s\n", argv[1],
 	       maxerr, int8 ? " steps" : "", sumerr / nin, bad, nin, int8 ? "one step" : "tolerance");
 	if (int8)

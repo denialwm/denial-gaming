@@ -33,7 +33,7 @@ On the phone, a folder with `qnn-conv` and, from `$Q/lib/aarch64-oe-linux-gcc11.
 libQnnSystem.so, so never the same folder). As root or a member of `fastrpc`:
 
     LD_LIBRARY_PATH=$PWD ADSP_LIBRARY_PATH="$PWD/dsp;/usr/lib/rfsa/adsp" \
-      ./qnn-conv fp16|int8 HEIGHT WIDTH RUNS LAYERS [copy|dmabuf]
+      ./qnn-conv fp16|int8 HEIGHT WIDTH RUNS LAYERS [copy|dmabuf] [default|burst|poll]
 
 FP16 passes when every output is within FP16 tolerance of the CPU's. INT8
 (activations with zero point 128, symmetric weights, 32-bit biases) is
@@ -79,3 +79,32 @@ every call is fixed (the round trip to the CDSP at QNN's default power
 vote); at 720p the first layer adds about 2.3 ms for moving 16 channels in
 and out of the HTP's own layout, which a 3 or 4 channel frame makes
 smaller; every further layer costs 0.73 ms.
+
+### Power vote
+
+QNN's default vote leaves the HTP at low clocks. `burst` sets a DCVS v3
+vote (performance mode, DCVS off, bus and core at the maximum voltage
+corner, sleep disabled, 40 us sleep latency) and FastRPC's control latency
+to 100 us; `poll` adds FastRPC polling (9999 us), a CPU core spinning for
+each answer.
+
+Pad 4, dmabuf, all PASS:
+
+| Size | Type | Layers | default | burst | poll |
+|---|---|---|---|---|---|
+| 64x64 | INT8 | 1 | 0.76 ms | 0.16 ms | 0.08 ms |
+| 1280x720 | INT8 | 1 | 3.04 ms | 0.95 ms | 0.71 ms |
+| 1280x720 | INT8 | 8 | 7.56 ms | 1.49 ms | 1.31 ms |
+| 1280x720 | INT8 | 32 | | 6.78 ms | |
+| 1920x1080 | INT8 | 1 | | 1.72 ms | |
+| 1920x1080 | INT8 | 8 | | 5.43 ms | |
+| 1280x720 | FP16 | 1 | | 1.82 ms | |
+| 1280x720 | FP16 | 8 | | 6.80 ms | |
+
+Under burst an extra 720p INT8 layer costs 0.077 ms in an 8-layer chain
+(about 11 TMAC/s) and 0.19 ms in a 32-layer one; 1080p 0.53 ms; FP16 at
+720p 0.71 ms. (At 32 layers the test's random weights saturate the
+activations, 9.4 steps from exact float for both the NPU and the CPU INT8
+chain.) Polling saves under 0.25 ms a call for a spinning CPU core. Burst
+keeps the NPU at its top clock and awake: an upscaler should vote it only
+while frames come, and its power draw is not measured yet.
