@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Build aarch64 pacman packages from the recipes.
+# Usage: tools/pack [RECIPE...]          (no names: all of them)
+#        tools/pack --list [RECIPE...]   print the package files they make
+#
+# Writes $DENIAL_GAMING_CACHE/packages/, keeping only the newest build of each
+# package.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cache=${DENIAL_GAMING_CACHE:-$HOME/.cache/denial-gaming}
+mkdir -p "$cache/packages" "$cache/makepkg" "$cache/sources"
+
+listing=
+[ "${1:-}" != --list ] || { listing=1; shift; }
+recipes=("$@")
+[ ${#recipes[@]} -gt 0 ] || mapfile -t recipes < <(cd "$here/recipes" && ls -d */ | tr -d /)
+
+# The recipes link against cross.sh's Arch Linux ARM root: bring it to the
+# live repositories first; a failed update stops here.
+if [ -z "$listing" ] && [ -z "${DENIAL_GAMING_SYSROOT:-}" ]; then
+  /mnt/development/denial-os/denial/tools/alarm-sysroot update /mnt/development/denial-os/cross/alarm-sysroot
+fi
+
+conf=$(mktemp)
+trap 'rm -f "$conf"' EXIT
+{ cat /etc/makepkg.conf; echo 'CARCH=aarch64'; echo 'CHOST=aarch64-unknown-linux-gnu'
+  echo 'PKGEXT=.pkg.tar.zst'; echo "PKGDEST=$cache/packages"
+  echo "BUILDDIR=$cache/makepkg"; echo "SRCDEST=$cache/sources"
+  echo 'BUILDENV=(!distcc color !ccache !check !sign)'
+  # This workstation's flags (-march=native and the like) are not the phone's.
+  echo 'CFLAGS="-O2 -pipe"'; echo 'CXXFLAGS="-O2 -pipe"'; echo 'LDFLAGS=""'
+  echo 'LTOFLAGS=""'; } > "$conf"
+
+for recipe in "${recipes[@]}"; do
+  mapfile -t files < <(cd "$here/recipes/$recipe" && makepkg --config "$conf" --packagelist)
+  if [ -n "$listing" ]; then printf '%s\n' "${files[@]}"; continue; fi
+  echo "== $recipe"
+  (cd "$here/recipes/$recipe" && makepkg --config "$conf" -f --nodeps --noconfirm)
+  # One build per package: drop the older files of what this recipe made.
+  for file in "${files[@]}"; do
+    name=$(basename "$file")
+    pkg=${name%-*-*-*}
+    for old in "$cache/packages/$pkg"-[0-9]*.pkg.tar.zst; do
+      [ "$(basename "$old")" = "$name" ] || rm -f "$old"
+    done
+  done
+done

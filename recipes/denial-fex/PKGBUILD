@@ -1,0 +1,86 @@
+# FEX, the x86 and x86-64 emulator, for aarch64 Linux. Build: tools/pack denial-fex
+#
+# The Linux part only: FEXInterpreter runs x86 Linux programs and binfmt_misc
+# hands it every x86 executable. No thunks (they need x86 cross compilers)
+# and no FEXConfig (Qt). The Windows DLLs for an ARM64 Wine come later, from
+# the same source with llvm-mingw.
+#
+# FEX builds with clang only. The submodules the Linux part uses come as
+# sources of their own and are wired in by prepare(); test binaries, vixl,
+# zydis, tracy and Catch2 stay out.
+pkgname=denial-fex
+_tag=FEX-2612
+pkgver=2612
+pkgrel=1
+pkgdesc="Fast x86 and x86-64 emulator for aarch64 Linux"
+url="https://fex-emu.com/"
+arch=(aarch64)
+license=(MIT)
+depends=(glibc gcc-libs)
+optdepends=('squashfuse: mount an x86 root filesystem image'
+            'erofs-utils: mount an x86 root filesystem image')
+makedepends=(clang lld llvm cmake ninja python git)
+provides=(fex-emu)
+conflicts=(fex-emu)
+# This workstation's strip does not read aarch64; package() strips with llvm-strip.
+options=(!strip !debug !lto)
+# path in the FEX tree, source name
+_submodules=(
+  External/jemalloc_glibc:jemalloc_glibc
+  External/rpmalloc:rpmalloc
+  External/unordered_dense:unordered_dense
+  External/xxhash:xxhash
+  External/fmt:fmt
+  External/range-v3:range-v3
+  External/drm-headers:drm-headers
+  Source/Common/cpp-optparse:cpp-optparse
+)
+source=("FEX::git+https://github.com/FEX-Emu/FEX.git#tag=$_tag"
+        "jemalloc_glibc::git+https://github.com/FEX-Emu/jemalloc.git"
+        "rpmalloc::git+https://github.com/FEX-Emu/rpmalloc.git"
+        "unordered_dense::git+https://github.com/martinus/unordered_dense.git"
+        "xxhash::git+https://github.com/Cyan4973/xxHash.git"
+        "fmt::git+https://github.com/fmtlib/fmt.git"
+        "range-v3::git+https://github.com/ericniebler/range-v3.git"
+        "drm-headers::git+https://github.com/FEX-Emu/drm-headers.git"
+        "cpp-optparse::git+https://github.com/Sonicadvance1/cpp-optparse")
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+. "$startdir/../../cross.sh"
+
+prepare() {
+  cd FEX
+  local entry path name
+  for entry in "${_submodules[@]}"; do
+    path=${entry%%:*} name=${entry##*:}
+    git submodule init "$path"
+    git config "submodule.$path.url" "$srcdir/$name"
+    git -c protocol.file.allow=always submodule update "$path"
+  done
+  cmake_toolchain "$srcdir/toolchain.cmake"
+}
+
+build() {
+  cmake -S FEX -B build -G Ninja \
+    -D CMAKE_TOOLCHAIN_FILE="$srcdir/toolchain.cmake" \
+    -D CMAKE_BUILD_TYPE=Release \
+    -D CMAKE_INSTALL_PREFIX=/usr \
+    -D CMAKE_INSTALL_LIBDIR=lib \
+    -D BUILD_TESTING=OFF \
+    -D BUILD_FEXCONFIG=OFF \
+    -D BUILD_THUNKS=OFF \
+    -D ENABLE_CCACHE=OFF \
+    -D ENABLE_LTO=ON \
+    -D CMAKE_DISABLE_FIND_PACKAGE_fmt=ON \
+    -D CMAKE_DISABLE_FIND_PACKAGE_xxhash=ON \
+    -D CMAKE_DISABLE_FIND_PACKAGE_unordered_dense=ON
+  cmake --build build
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  # FEXCore's headers serve only programs built against it; none here.
+  rm -r "$pkgdir/usr/include"
+  llvm-strip --strip-unneeded "$pkgdir"/usr/bin/* "$pkgdir"/usr/lib/libFEXCore.so \
+    "$pkgdir"/usr/lib/gdb/libFEXGDBReader.so
+  install -Dm644 FEX/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
