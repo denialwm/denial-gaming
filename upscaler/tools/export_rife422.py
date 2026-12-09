@@ -238,9 +238,9 @@ def run_folded_graph(layers, s0, s1, warp, act_ranges=None, record_ranges=None,
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="/home/logix/.cache/denial-gaming/rife/v4.22.lite/train_log/flownet.pkl")
-    ap.add_argument("--ref-img", default="/home/logix/.cache/phonewave/iceland/fsr4-capture/preview_final.png")
-    ap.add_argument("--out", default="/home/logix/.cache/denial-gaming/rife/fg_rife422_qnn.bin")
+    ap.add_argument("--ckpt", default=os.path.expanduser("~/.cache/denial-gaming/rife/v4.22.lite/train_log/flownet.pkl"))
+    ap.add_argument("--ref-img", default=os.path.expanduser("~/.cache/denial-gaming/rife/calib.png"))
+    ap.add_argument("--out", default=os.path.expanduser("~/.cache/denial-gaming/rife/fg_rife422_qnn.bin"))
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

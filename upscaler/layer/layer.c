@@ -478,8 +478,8 @@ static int load_local_prepass_weights(uint8_t out[1088])
 	const char *cands[] = {
 		env,
 		home_path[0] ? home_path : NULL,
-		"/var/lib/fsr4-npud/weights.bin",
-		"/home/logix/.local/share/denial-fsr4/weights.bin",
+		"/var/lib/npud/weights.bin",
+		"/usr/share/npud/weights.bin",
 	};
 	for (int i = 0; i < 4; i++) {
 		if (!cands[i] || !cands[i][0])

@@ -574,13 +574,18 @@ static float get_scale_override(void)
 	if (env && env[0]) {
 		snprintf(buf, sizeof(buf), "%s", env);
 	} else {
-		const char *paths[] = {
-			"Z:\\home\\logix\\.config\\denial-fsr4\\scale",
-			"Z:\\tmp\\denial-fsr4-scale",
-			NULL,
-		};
-		for (int i = 0; paths[i]; i++) {
-			FILE *f = fopen(paths[i], "r");
+		wchar_t wpaths[2][MAX_PATH];
+		int npaths = 0;
+		const char *home = getenv("HOME");
+		if (home && home[0] == '/') {
+			wchar_t whome[MAX_PATH];
+			if (ffx_unix_to_wine_path(home, whome, MAX_PATH) &&
+			    _snwprintf(wpaths[npaths], MAX_PATH, L"%ls\\.config\\denial-fsr4\\scale", whome) > 0)
+				npaths++;
+		}
+		wcscpy(wpaths[npaths++], L"Z:\\tmp\\denial-fsr4-scale");
+		for (int i = 0; i < npaths; i++) {
+			FILE *f = _wfopen(wpaths[i], L"r");
 			if (f) {
 				size_t n = fread(buf, 1, sizeof(buf) - 1, f);
 				buf[n] = '\0';

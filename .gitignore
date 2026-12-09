@@ -1,2 +1,7 @@
 target/
 __pycache__/
+build/
+*.spv
+*.o
+*.pkg.tar.*
+upscaler/layer/vk_cmd_wrappers.inc
