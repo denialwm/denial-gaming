@@ -1,0 +1,60 @@
+#version 450
+// Format-agnostic input capture shader for offline FSR 4 replay and benchmarking.
+// Packs color (RGBA16F), depth (R32F), motion vectors (RG16F), and optional 1x1
+// game exposure into binding 15 (host-visible SSBO). Dispatched only when
+// DENIAL_FSR4_DUMP_DIR is enabled and capture is triggered.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 15, std430) writeonly buffer DumpBuf {
+	uint dump_out[];
+};
+
+void main() {
+	uint x = gl_GlobalInvocationID.x;
+	uint y = gl_GlobalInvocationID.y;
+	uint RW = render_w();
+	uint RH = render_h();
+	uint OW = uint(out_w());
+	uint OH = uint(out_h());
+	bool mv_disp = (flags() & FLAG_MV_DISPLAY_RES) != 0u;
+	uint MVW = mv_disp ? OW : RW;
+	uint MVH = mv_disp ? OH : RH;
+
+	uint color_off = 16u;
+	uint depth_off = color_off + RW * RH * 2u;
+	uint mv_off    = depth_off + RW * RH;
+
+	if (x == 0u && y == 0u) {
+		dump_out[0] = RW;
+		dump_out[1] = RH;
+		dump_out[2] = OW;
+		dump_out[3] = OH;
+		dump_out[4] = MVW;
+		dump_out[5] = MVH;
+		float gexp = (flags() & FLAG_USE_GAME_EXPOSURE) != 0u
+			? texelFetch(game_expo_tex, ivec2(0, 0), 0).r
+			: 1.0;
+		dump_out[6] = floatBitsToUint(gexp);
+		dump_out[7] = floatBitsToUint(expo.x);
+		dump_out[8] = floatBitsToUint(expo.y);
+		dump_out[9] = flags();
+	}
+
+	if (x < RW && y < RH) {
+		uint idx = y * RW + x;
+		vec3 c = texelFetch(color_tex, ivec2(x, y), 0).rgb;
+		dump_out[color_off + idx * 2u + 0u] = packHalf2x16(c.rg);
+		dump_out[color_off + idx * 2u + 1u] = packHalf2x16(vec2(c.b, 0.0));
+		float d = texelFetch(depth_tex, ivec2(x, y), 0).r;
+		dump_out[depth_off + idx] = floatBitsToUint(d);
+	}
+
+	if (x < MVW && y < MVH) {
+		uint midx = y * MVW + x;
+		vec2 m = texelFetch(mv_tex, ivec2(x, y), 0).xy;
+		dump_out[mv_off + midx] = packHalf2x16(m);
+	}
+}

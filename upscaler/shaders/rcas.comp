@@ -1,0 +1,86 @@
+#version 450
+// Aligned 16x8 LDS-tiled Robust Contrast Adaptive Sharpening (RCAS) + log-decode.
+//
+// Uses 16x8 = 128 threads (1 exact Adreno 840 wave) outputting a 100% UBWC-aligned
+// 16x8 tile (zero wasted halo output lanes, zero cross-tile UBWC RMW). Cooperatively
+// loads the 18x10 = 180 pixel neighborhood into 1.44 KB FP16 LDS (1.40 fetches/thread).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+shared f16vec4 s_lin[180]; // 18 x 10
+
+void main() {
+	int OW = out_w(), OH = out_h();
+	int ry0 = int(valid_y0());
+	int ry1 = min(int(extra.y != 0u ? extra.y : uint(OH)), OH);
+	int bx0 = int(gl_WorkGroupID.x * 16u) - 1;
+	int by0 = ry0 + int(gl_WorkGroupID.y * 8u) - 1;
+	float k_exp = max(expo.x / max(cb[5].y, 1e-6), 1e-6);
+
+	uint lidx = gl_LocalInvocationIndex;
+	// First 128 pixels
+	{
+		int ly = int(lidx) / 18;
+		int lx = int(lidx) - ly * 18;
+		ivec2 p = clamp(ivec2(bx0 + lx, by0 + ly), ivec2(0), ivec2(OW - 1, OH - 1));
+		vec3 lin = dec_color(texelFetch(history_nearest_tex, p, 0).rgb * 2.0, k_exp);
+		s_lin[lidx] = f16vec4(f16vec3(min(lin, vec3(65000.0))), float16_t(0.0));
+	}
+	// Remaining 52 border pixels
+	if (lidx < 52u) {
+		uint idx2 = lidx + 128u;
+		int ly = int(idx2) / 18;
+		int lx = int(idx2) - ly * 18;
+		ivec2 p = clamp(ivec2(bx0 + lx, by0 + ly), ivec2(0), ivec2(OW - 1, OH - 1));
+		vec3 lin = dec_color(texelFetch(history_nearest_tex, p, 0).rgb * 2.0, k_exp);
+		s_lin[idx2] = f16vec4(f16vec3(min(lin, vec3(65000.0))), float16_t(0.0));
+	}
+	barrier();
+
+	ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+	ivec2 p = ivec2(int(gl_WorkGroupID.x * 16u) + lid.x, ry0 + int(gl_WorkGroupID.y * 8u) + lid.y);
+	if (p.x >= OW || p.y >= ry1)
+		return;
+
+	int c = (lid.y + 1) * 18 + (lid.x + 1);
+	f16vec3 e = s_lin[c].rgb;
+	f16vec3 b = s_lin[c - 18].rgb;
+	f16vec3 d = s_lin[c - 1].rgb;
+	f16vec3 f = s_lin[c + 1].rgb;
+	f16vec3 h = s_lin[c + 18].rgb;
+
+	const float16_t ONE = float16_t(1.0);
+	const float16_t HALF = float16_t(0.5);
+	f16vec3 eb = b / (ONE + b);
+	f16vec3 ed = d / (ONE + d);
+	f16vec3 ee = e / (ONE + e);
+	f16vec3 ef = f / (ONE + f);
+	f16vec3 eh = h / (ONE + h);
+
+	float16_t bL = eb.b * HALF + (eb.r * HALF + eb.g);
+	float16_t dL = ed.b * HALF + (ed.r * HALF + ed.g);
+	float16_t eL = ee.b * HALF + (ee.r * HALF + ee.g);
+	float16_t fL = ef.b * HALF + (ef.r * HALF + ef.g);
+	float16_t hL = eh.b * HALF + (eh.r * HALF + eh.g);
+
+	float16_t nz = float16_t(0.25) * (bL + dL + fL + hL) - eL;
+	float16_t range = max(max(max(bL, dL), max(eL, max(fL, hL))) - min(min(min(bL, dL), min(eL, min(fL, hL))), float16_t(1e-4)), float16_t(1e-4));
+	nz = clamp(abs(nz) / range, float16_t(0.0), ONE);
+	nz = float16_t(-0.5) * nz + ONE;
+
+	f16vec3 mn4 = min(min(eb, ed), min(ef, eh));
+	f16vec3 mx4 = max(max(eb, ed), max(ef, eh));
+	f16vec3 hitMin = mn4 / max(float16_t(4.0) * mx4, f16vec3(1e-4));
+	f16vec3 hitMax = (ONE - mx4) / min(float16_t(4.0) * mn4 - float16_t(4.0), f16vec3(-1e-4));
+	f16vec3 lobeRGB = max(-hitMin, hitMax);
+	float16_t lobe = max(float16_t(-0.1875), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), float16_t(0.0)));
+
+	float16_t sharp = float16_t(exp2(-(2.0 - 2.0 * clamp(cb[6].x, 0.0, 1.0))));
+	float16_t w = lobe * sharp * nz;
+
+	f16vec3 out_rgb = max((w * (b + d + f + h) + e) / (float16_t(4.0) * w + ONE), f16vec3(0.0));
+	imageStore(output_img, p, vec4(vec3(out_rgb), 1.0));
+}

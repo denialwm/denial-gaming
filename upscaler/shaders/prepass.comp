@@ -1,0 +1,284 @@
+#version 450
+// Parameterized FSR 4 prepass: one invocation per tensor pixel (2x2 block of
+// output pixels), 8x8 workgroup.
+// - Prepass weights read directly from hardware UBO constant file (zero LDS
+//   loads, zero unpack barrier overhead).
+// - Cooperative LDS tiles for pre-encoded FP16 render color and depth.
+// - Precomputed 1D Gaussian weights (8 exp2 instead of 16 per thread).
+// - Shared 3x3 depth dilation + MV fetch + Catmull-Rom weights per 2x2 block.
+// - 5-tap Catmull-Rom history filter (drops 4 tiny corner taps).
+// - Exposure fast-path when prev/curr exposure match.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+shared float s_depth[400];    // up to 20x20 render depths
+shared f16vec4 s_col[324];    // up to 18x18 pre-encoded render colors (rgb)
+
+float gw(float d, float s) {
+	float t = s * d;
+	return exp2(t * t * -3.2654933929443359);
+}
+
+int rpos(float o, float s, float p) {
+	return int(roundEven((s * 0.5 - 0.5) + s * (p + o)));
+}
+
+float depth_at_tex(int x, int y, int rw, int rh_i, bool inverted) {
+	if (x < 0 || y < 0 || x >= rw || y >= rh_i)
+		return inverted ? 0.0 : 1.0;
+	return texelFetch(depth_tex, ivec2(x, y), 0).r;
+}
+
+struct CR { float b, c, w0, w12, w3, w2; };
+CR catmull_rom(float q) {
+	CR r;
+	float p = q + 0.5;
+	r.b = floor(p - 0.5);
+	float c = r.b + 0.5;
+	r.c = c;
+	float t = p - c;
+	float t2 = t * t;
+	r.w0 = (((1.0 - t * 0.5) * t) - 0.5) * t;
+	r.w2 = (((2.0 - t * 1.5) * t) + 0.5) * t;
+	r.w3 = (t * 0.5 - 0.5) * t2;
+	r.w12 = (((t * 1.5 - 2.5) * t2) + 1.0) + r.w2;
+	return r;
+}
+
+// Each uvec4 in pw[64] holds 8 f16 weights = one (dy, o, dx) 8-feature vector!
+// Index: (dy * 16 + o) * 2 + dx  (0..63).
+float16_t wdot(int idx, f16vec4 flo, f16vec4 fhi) {
+	uvec4 u = pw[idx];
+	f16vec4 wlo = f16vec4(unpackFloat2x16(u.x), unpackFloat2x16(u.y));
+	f16vec4 whi = f16vec4(unpackFloat2x16(u.z), unpackFloat2x16(u.w));
+	return dot(flo, wlo) + dot(fhi, whi);
+}
+
+void main() {
+	uint lidx = gl_LocalInvocationIndex;
+	int OW = out_w(), OH = out_h();
+	int RW = int(render_w()), RH = int(render_h());
+	uint fl = flags();
+	bool inverted = (fl & FLAG_DEPTH_INVERTED) != 0u;
+	bool reset = is_reset();
+	float k_curr = expo.x / max(cb[5].y, 1e-6);
+	float k125 = k_curr * 150.0;
+	float k_prev = max(expo.y / max(cb[5].z, 1e-6), 1e-6);
+	bool same_expo = abs(k_curr - k_prev) <= 1e-5 * max(k_curr, 1.0);
+
+	uint sy0 = strip_y0(), sh = strip_h();
+	uint vy0_lim = valid_y0(), vy1_lim = valid_y1();
+
+	// Compute workgroup render bounds for color and depth tiles (16x16 output pixels).
+	vec4 s1 = cb[1];
+	int bx0 = min(int(gl_WorkGroupID.x * 16u), OW - 1);
+	int by0 = min(int((sy0 + gl_WorkGroupID.y * 8u) * 2u), OH - 1);
+	int bx1 = min(bx0 + 15, OW - 1);
+	int by1 = min(by0 + 15, OH - 1);
+
+	int cx0 = int(floor((s1.x * 0.5 - 0.5) + s1.x * float(bx0) + s1.z));
+	int cy0 = int(floor((s1.y * 0.5 - 0.5) + s1.y * float(by0) + s1.w));
+	int cx1 = int(floor((s1.x * 0.5 - 0.5) + s1.x * float(bx1) + s1.z)) + 1;
+	int cy1 = int(floor((s1.y * 0.5 - 0.5) + s1.y * float(by1) + s1.w)) + 1;
+	int cw = cx1 - cx0 + 1;
+	int ch = cy1 - cy0 + 1;
+	bool use_col_lds = (cw > 0 && ch > 0 && cw * ch <= 324);
+	if (use_col_lds) {
+		int n = cw * ch;
+		for (int i = int(lidx); i < n; i += 64) {
+			int ly = i / cw;
+			int lx = i - ly * cw;
+			s_col[i] = f16vec4(f16vec3(enc(color_at(cx0 + lx, cy0 + ly), k125)), float16_t(0.0));
+		}
+	}
+
+	int dx0 = rpos(-1.0, s1.x, float(bx0));
+	int dy0 = rpos(-1.0, s1.y, float(by0));
+	int dx1 = rpos(1.0, s1.x, float(bx1));
+	int dy1 = rpos(1.0, s1.y, float(by1));
+	int dw = dx1 - dx0 + 1;
+	int dh = dy1 - dy0 + 1;
+	bool use_dep_lds = (dw > 0 && dh > 0 && dw * dh <= 400);
+	if (use_dep_lds) {
+		int n = dw * dh;
+		for (int i = int(lidx); i < n; i += 64) {
+			int ly = i / dw;
+			int lx = i - ly * dw;
+			s_depth[i] = depth_at_tex(dx0 + lx, dy0 + ly, RW, RH, inverted);
+		}
+	}
+
+	barrier();
+
+	uint ly = gl_GlobalInvocationID.y;
+	uint TW = tensor_w(), TH = tensor_h();
+	ivec2 t = ivec2(int(gl_GlobalInvocationID.x), int(sy0 + ly));
+	if (uint(t.x) >= TW || ly >= sh || uint(t.y) >= TH)
+		return;
+	bool write_hr = (uint(t.y) >= vy0_lim && uint(t.y) < vy1_lim);
+
+	// Shared 3x3 nearest-depth MV lookup once per 2x2 output block (centered at +0.5).
+	int px_base = clamp(2 * t.x, 0, OW - 1);
+	int py_base = clamp(2 * t.y, 0, OH - 1);
+	float cx_out = float(px_base) + 0.5;
+	float cy_out = float(py_base) + 0.5;
+	int xs0 = rpos(-1.0, s1.x, cx_out), xs1 = rpos(0.0, s1.x, cx_out), xs2 = rpos(1.0, s1.x, cx_out);
+	int ys0 = rpos(-1.0, s1.y, cy_out), ys1 = rpos(0.0, s1.y, cy_out), ys2 = rpos(1.0, s1.y, cy_out);
+	int bx = xs1, by = ys1;
+	float bd = use_dep_lds ? s_depth[(by - dy0) * dw + (bx - dx0)] : depth_at_tex(bx, by, RW, RH, inverted);
+	int xs[3] = int[](xs0, xs1, xs2);
+	int ys[3] = int[](ys0, ys1, ys2);
+	const ivec2 order[8] = ivec2[](ivec2(0, 0), ivec2(0, 1), ivec2(0, 2), ivec2(1, 0),
+				       ivec2(1, 2), ivec2(2, 0), ivec2(2, 1), ivec2(2, 2));
+	for (int k = 0; k < 8; k++) {
+		int x = xs[order[k].x], y = ys[order[k].y];
+		float d = use_dep_lds ? s_depth[(y - dy0) * dw + (x - dx0)] : depth_at_tex(x, y, RW, RH, inverted);
+		if (inverted ? (d > bd) : (d < bd)) { bd = d; bx = x; by = y; }
+	}
+	vec2 m = vec2(0.0);
+	if ((fl & FLAG_MV_DISPLAY_RES) != 0u) {
+		ivec2 mv_p = clamp(ivec2(2 * t.x, 2 * t.y) + ivec2(round(vec2(float(bx - xs1), float(by - ys1)) * cb[0].zw)),
+				   ivec2(0), ivec2(OW - 1, OH - 1));
+		m = texelFetch(mv_tex, mv_p, 0).xy;
+	} else if (bx >= 0 && by >= 0 && bx < RW && by < RH) {
+		m = texelFetch(mv_tex, ivec2(bx, by), 0).xy;
+	}
+	float m373 = cb[2].x * m.x, m374 = cb[2].y * m.y;
+	bool valid = !reset && !(isnan(m373) || isnan(m374) || isinf(m373) || isinf(m374) || abs(m373) > 1e6 || abs(m374) > 1e6);
+	if (!valid) { m373 = 0.0; m374 = 0.0; }
+	float invOW = cb[0].x, invOH = cb[0].y;
+	float mv_ox = (abs(m373) <= invOW * 0.03125 ? 0.0 : m373) * float(OW);
+	float mv_oy = (abs(m374) <= invOH * 0.03125 ? 0.0 : m374) * float(OH);
+
+	// Precompute shared Catmull-Rom weights once for all 4 pixels in the 2x2 block!
+	CR X0 = catmull_rom(mv_ox + float(px_base));
+	CR Y0 = catmull_rom(mv_oy + float(py_base));
+	float cr_w_sum = (X0.w12 * Y0.w0) + (X0.w0 * Y0.w12) + (X0.w12 * Y0.w12) + (X0.w3 * Y0.w12) + (X0.w12 * Y0.w3);
+	float inv_cr_w = 1.0 / cr_w_sum;
+	float16_t h_wt = float16_t(X0.w12 * Y0.w0  * inv_cr_w);
+	float16_t h_wl = float16_t(X0.w0  * Y0.w12 * inv_cr_w);
+	float16_t h_wc = float16_t(X0.w12 * Y0.w12 * inv_cr_w);
+	float16_t h_wr = float16_t(X0.w3  * Y0.w12 * inv_cr_w);
+	float16_t h_wb = float16_t(X0.w12 * Y0.w3  * inv_cr_w);
+	float ux0_b = (X0.b - 0.5) * invOW;
+	float ux1_b = ((X0.w2 / X0.w12) + X0.c) * invOW;
+	float ux2_b = (X0.b + 2.5) * invOW;
+	float vy0_b = (Y0.b - 0.5) * invOH;
+	float vy1_b = ((Y0.w2 / Y0.w12) + Y0.c) * invOH;
+	float vy2_b = (Y0.b + 2.5) * invOH;
+
+	// Precompute 1D color Gaussian weights (8 exp2 instead of 16 per thread).
+	int cpx_a[2] = int[](px_base, clamp(2 * t.x + 1, 0, OW - 1));
+	int cpy_a[2] = int[](py_base, clamp(2 * t.y + 1, 0, OH - 1));
+	int x0_a[2], y0_a[2];
+	vec2 wx_a[2], wy_a[2];
+	for (int i = 0; i < 2; i++) {
+		float p98 = (s1.x * 0.5 - 0.5) + s1.x * float(cpx_a[i]) + s1.z;
+		float p99 = (s1.y * 0.5 - 0.5) + s1.y * float(cpy_a[i]) + s1.w;
+		x0_a[i] = int(floor(p98));
+		y0_a[i] = int(floor(p99));
+		wx_a[i] = vec2(gw(float(x0_a[i]) - p98, cb[0].z), gw(float(x0_a[i] + 1) - p98, cb[0].z));
+		wy_a[i] = vec2(gw(float(y0_a[i]) - p99, cb[0].w), gw(float(y0_a[i] + 1) - p99, cb[0].w));
+	}
+
+	f16vec4 a0 = f16vec4(pbias[0]);
+	f16vec4 a1 = f16vec4(pbias[1]);
+	f16vec4 a2 = f16vec4(pbias[2]);
+	f16vec4 a3 = f16vec4(pbias[3]);
+
+	for (int k = 0; k < 4; k++) {
+		int dx = k & 1, dy = k >> 1;
+		int px = 2 * t.x + dx;
+		int py = 2 * t.y + dy;
+		int cpx = cpx_a[dx];
+		int cpy = cpy_a[dy];
+
+		int x0 = x0_a[dx], y0 = y0_a[dy];
+		vec2 wx = wx_a[dx], wy = wy_a[dy];
+		float w242 = wy.x * wx.x, w243 = wy.x * wx.y, w244 = wy.y * wx.x, w245 = wy.y * wx.y;
+		float inv_w249 = 1.0 / ((w242 + w243) + (w244 + w245));
+		f16vec3 e00, e01, e10, e11;
+		if (use_col_lds) {
+			int row0 = (y0 - cy0) * cw + (x0 - cx0);
+			int row1 = row0 + cw;
+			e00 = s_col[row0].rgb;
+			e01 = s_col[row0 + 1].rgb;
+			e10 = s_col[row1].rgb;
+			e11 = s_col[row1 + 1].rgb;
+		} else {
+			e00 = f16vec3(enc(color_at(x0, y0), k125));
+			e01 = f16vec3(enc(color_at(x0 + 1, y0), k125));
+			e10 = f16vec3(enc(color_at(x0, y0 + 1), k125));
+			e11 = f16vec3(enc(color_at(x0 + 1, y0 + 1), k125));
+		}
+		f16vec3 col = float16_t(w242 * inv_w249) * e00 + float16_t(w243 * inv_w249) * e01 +
+			      float16_t(w244 * inv_w249) * e10 + float16_t(w245 * inv_w249) * e11;
+		float16_t w277 = float16_t(max(max(w242, w243), max(w244, w245)) * 0.1);
+
+		float q415 = mv_ox + float(cpx);
+		float q416 = mv_oy + float(cpy);
+		bool inside = valid && q415 >= 0.0 && q415 <= float(OW - 1) && q416 >= 0.0 && q416 <= float(OH - 1);
+
+		f16vec3 h = f16vec3(0.0);
+		f16vec4 r = f16vec4(0.0);
+		if (inside) {
+			float fdx = float(cpx - px_base) * invOW;
+			float fdy = float(cpy - py_base) * invOH;
+			float ux0 = ux0_b + fdx, ux1 = ux1_b + fdx, ux2 = ux2_b + fdx;
+			float vy0 = vy0_b + fdy, vy1 = vy1_b + fdy, vy2 = vy2_b + fdy;
+			h = (f16vec3(textureLod(history_tex, vec2(ux1, vy0), 0.0).rgb) * h_wt
+			  + f16vec3(textureLod(history_tex, vec2(ux0, vy1), 0.0).rgb) * h_wl
+			  + f16vec3(textureLod(history_tex, vec2(ux1, vy1), 0.0).rgb) * h_wc
+			  + f16vec3(textureLod(history_tex, vec2(ux2, vy1), 0.0).rgb) * h_wr
+			  + f16vec3(textureLod(history_tex, vec2(ux1, vy2), 0.0).rgb) * h_wb) * float16_t(2.0);
+			r = f16vec4(textureLod(recurrent_tex, vec2((q415 + 0.5) * invOW, (q416 + 0.5) * invOH), 0.0));
+		}
+
+		f16vec3 h_reexp;
+		if (!valid) {
+			h_reexp = f16vec3(0.0);
+		} else if (same_expo) {
+			h_reexp = max(h, f16vec3(0.0));
+		} else {
+			vec3 dec = max((exp2(max(vec3(h), vec3(0.0)) * 12.28870391845703125) - 1.0) * 0.006666666828095913, vec3(0.0)) / k_prev;
+			h_reexp = f16vec3(enc(dec, k125));
+		}
+		f16vec3 hp = valid ? mix(h_reexp, col, w277) : f16vec3(0.0);
+		if (write_hr && px < OW && py < OH)
+			imageStore(hr_img, ivec2(px, py), vec4(vec3(hp) * 0.5, 0.0));
+
+		float16_t l734 = col.g * float16_t(0.7152) + col.r * float16_t(0.2126) + col.b * float16_t(0.0722);
+		float16_t l739 = hp.g * float16_t(0.7152) + hp.r * float16_t(0.2126) + hp.b * float16_t(0.0722);
+		float16_t a743 = ((col.b - l734) - hp.b + l739) * float16_t(0.53890925);
+		float16_t a749 = ((col.r - l734) - hp.r + l739) * float16_t(0.63500124);
+		float16_t f0 = l734 * float16_t(2.0) - float16_t(1.0);
+		float16_t f1 = l739 * float16_t(2.0) - float16_t(1.0);
+		float16_t f2 = float16_t(sqrt(float(a749) * float(a749) + float(a743) * float(a743) + 1e-6));
+		f16vec4 f_lo = f16vec4(f0, f1, f2, r.x * float16_t(2.0) - float16_t(1.0));
+		f16vec4 f_hi = f16vec4(r.y * float16_t(2.0) - float16_t(1.0), r.z * float16_t(2.0) - float16_t(1.0),
+				       r.w * float16_t(2.0) - float16_t(1.0), float16_t(0.0));
+
+		int b = dy * 32 + dx;
+		a0 += f16vec4(wdot(b +  0, f_lo, f_hi), wdot(b +  2, f_lo, f_hi),
+			      wdot(b +  4, f_lo, f_hi), wdot(b +  6, f_lo, f_hi));
+		a1 += f16vec4(wdot(b +  8, f_lo, f_hi), wdot(b + 10, f_lo, f_hi),
+			      wdot(b + 12, f_lo, f_hi), wdot(b + 14, f_lo, f_hi));
+		a2 += f16vec4(wdot(b + 16, f_lo, f_hi), wdot(b + 18, f_lo, f_hi),
+			      wdot(b + 20, f_lo, f_hi), wdot(b + 22, f_lo, f_hi));
+		a3 += f16vec4(wdot(b + 24, f_lo, f_hi), wdot(b + 26, f_lo, f_hi),
+			      wdot(b + 28, f_lo, f_hi), wdot(b + 30, f_lo, f_hi));
+	}
+
+	uint base = (ly * TW + uint(t.x)) * 4u;
+	ivec4 q0 = ivec4(clamp(roundEven(vec4(a0) * 64.0), -128.0, 127.0)) & 0xff;
+	ivec4 q1 = ivec4(clamp(roundEven(vec4(a1) * 64.0), -128.0, 127.0)) & 0xff;
+	ivec4 q2 = ivec4(clamp(roundEven(vec4(a2) * 64.0), -128.0, 127.0)) & 0xff;
+	ivec4 q3 = ivec4(clamp(roundEven(vec4(a3) * 64.0), -128.0, 127.0)) & 0xff;
+	tensor[base + 0u] = uint(q0.x) | (uint(q0.y) << 8) | (uint(q0.z) << 16) | (uint(q0.w) << 24);
+	tensor[base + 1u] = uint(q1.x) | (uint(q1.y) << 8) | (uint(q1.z) << 16) | (uint(q1.w) << 24);
+	tensor[base + 2u] = uint(q2.x) | (uint(q2.y) << 8) | (uint(q2.z) << 16) | (uint(q2.w) << 24);
+	tensor[base + 3u] = uint(q3.x) | (uint(q3.y) << 8) | (uint(q3.z) << 16) | (uint(q3.w) << 24);
+}

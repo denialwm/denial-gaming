@@ -1,0 +1,4 @@
+build/
+*.spv
+fsr4_shaders_spv.h
+vk_cmd_wrappers.inc

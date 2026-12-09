@@ -1,0 +1,133 @@
+#version 450
+// Parameterized FSR 4 final pass after the NPU network: one invocation per
+// output pixel in 8x8 workgroups.
+// - Cooperative LDS tile for pre-encoded FP16 render color (9x fewer color
+//   fetches and log2() calls per workgroup, mathematically exact).
+// - Hardware FP16 accumulation and sigmoid math.
+// Writes Recurrent and History, and when RCAS sharpening is disabled also
+// decodes History back to linear color into output_img.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+shared f16vec4 s_col[144]; // up to 12x12 pre-encoded render colors (for 8x8 output tile)
+
+const float K = 0.0007044409285299479961395263671875 * 80.0;
+
+float16_t sig16(float v) {
+	return float16_t(1.0 / (exp2(v * -K) + 1.0));
+}
+
+float head_byte(uint w, int k) {
+	return float(bitfieldExtract(int(w), k * 8, 8));
+}
+
+void main() {
+	int OW = out_w(), OH = out_h();
+	uint sy0 = strip_y0(), vy0_lim = valid_y0(), vy1_lim = valid_y1();
+	int py_start = int(vy0_lim * 2u);
+	int py_end = min(int(vy1_lim * 2u), OH);
+	float k_exp = expo.x / max(cb[5].y, 1e-6);
+	float k150 = k_exp * 150.0;
+
+	// Cooperatively load & log-encode the unique render color tile for this 8x8 WG.
+	vec4 s1 = cb[1];
+	int bx0 = min(int(gl_WorkGroupID.x * 8u), OW - 1);
+	int by0 = min(py_start + int(gl_WorkGroupID.y * 8u), OH - 1);
+	int bx1 = min(bx0 + 7, OW - 1);
+	int by1 = min(by0 + 7, OH - 1);
+	int cx0 = int(roundEven((s1.z - 0.5) + s1.x * (float(bx0) + 0.5))) - 1;
+	int cy0 = int(roundEven((s1.w - 0.5) + s1.y * (float(by0) + 0.5))) - 1;
+	int cx1 = int(roundEven((s1.z - 0.5) + s1.x * (float(bx1) + 0.5))) + 1;
+	int cy1 = int(roundEven((s1.w - 0.5) + s1.y * (float(by1) + 0.5))) + 1;
+	int cw = cx1 - cx0 + 1;
+	int ch = cy1 - cy0 + 1;
+	bool use_lds = (cw > 0 && ch > 0 && cw * ch <= 144);
+	if (use_lds) {
+		int n = cw * ch;
+		for (int i = int(gl_LocalInvocationIndex); i < n; i += 64) {
+			int ly = i / cw;
+			int lx = i - ly * cw;
+			s_col[i] = f16vec4(f16vec3(enc(color_at(cx0 + lx, cy0 + ly), k150)), float16_t(0.0));
+		}
+	}
+	barrier();
+
+	ivec2 p = ivec2(int(gl_GlobalInvocationID.x), py_start + int(gl_GlobalInvocationID.y));
+	if (p.x >= OW || p.y >= py_end)
+		return;
+
+	uint TW = tensor_w();
+	uint local_ty = uint(p.y >> 1) - sy0;
+	uint base = ((local_ty * TW + uint(p.x >> 1)) * 32u + uint(((p.y & 1) * 2 + (p.x & 1)) * 8)) >> 2u;
+	uint w0 = head[base + 0u];
+	uint w1 = head[base + 1u];
+	float a0 = head_byte(w0, 0);
+	float a1 = head_byte(w0, 1);
+	float a2 = head_byte(w0, 2);
+	float a3 = head_byte(w0, 3);
+	float a4 = head_byte(w1, 0);
+	float a5 = head_byte(w1, 1);
+	float a6 = head_byte(w1, 2);
+	float a7 = head_byte(w1, 3);
+
+	imageStore(recurrent_img, p, vec4(float(sig16(a4)), float(sig16(a5)), float(sig16(a6)), float(sig16(a7))));
+
+	float ep = exp2(a0 * K), em = exp2(a0 * -K);
+	float sx = 2.0 / (exp2(a1 * -K) + 1.0), sy = 2.0 / (exp2(a2 * -K) + 1.0);
+	float16_t sx2 = float16_t(sx * sx * -3.2654933929443359);
+	float16_t sy2 = float16_t(sy * sy * -3.2654933929443359);
+	float16_t corr = float16_t((((ep - em) / (em + ep)) * 2.0) * sx * sy * -3.2654933929443359);
+	float16_t alpha = is_reset() ? float16_t(0.0) : sig16(a3);
+
+	float qx = (s1.z - 0.5) + s1.x * (float(p.x) + 0.5);
+	float qy = (s1.w - 0.5) + s1.y * (float(p.y) + 0.5);
+	int rx = int(roundEven(qx)), ry = int(roundEven(qy));
+	float16_t dx_c = float16_t((float(rx) - qx) * cb[0].z);
+	float16_t dy_c = float16_t((float(ry) - qy) * cb[0].w);
+	float16_t step_x = float16_t(cb[0].z);
+	float16_t step_y = float16_t(cb[0].w);
+
+	f16vec3 num = f16vec3(0.0);
+	float16_t den = float16_t(0.0);
+	if (use_lds) {
+		int lbase = (ry - cy0) * cw + (rx - cx0);
+		for (int ty = -1; ty <= 1; ty++) {
+			float16_t dy = dy_c + float16_t(ty) * step_y;
+			float16_t dy_corr = dy * corr;
+			float16_t dy2_sy2 = (dy * dy) * sy2;
+			int row = lbase + ty * cw;
+			for (int tx = -1; tx <= 1; tx++) {
+				float16_t dx = dx_c + float16_t(tx) * step_x;
+				float16_t e = (dy_corr + dx * sx2) * dx + dy2_sy2;
+				float16_t w = exp2(e);
+				num += s_col[row + tx].rgb * w;
+				den += w;
+			}
+		}
+	} else {
+		for (int ty = -1; ty <= 1; ty++) {
+			float16_t dy = dy_c + float16_t(ty) * step_y;
+			float16_t dy_corr = dy * corr;
+			float16_t dy2_sy2 = (dy * dy) * sy2;
+			for (int tx = -1; tx <= 1; tx++) {
+				float16_t dx = dx_c + float16_t(tx) * step_x;
+				float16_t e = (dy_corr + dx * sx2) * dx + dy2_sy2;
+				float16_t w = exp2(e);
+				num += f16vec3(enc(color_at(rx + tx, ry + ty), k150)) * w;
+				den += w;
+			}
+		}
+	}
+	f16vec3 up = num / max(den, float16_t(1e-6));
+	f16vec3 hr = f16vec3(imageLoad(hr_img, p).rgb) * float16_t(2.0);
+	f16vec3 hist = mix(up, hr, alpha);
+	imageStore(history_img, p, vec4(vec3(hist) * 0.5, 1.0));
+
+	if ((flags() & FLAG_ENABLE_SHARPENING) == 0u) {
+		vec3 out_rgb = dec_color(vec3(hist), k_exp);
+		imageStore(output_img, p, vec4(out_rgb, 1.0));
+	}
+}
