@@ -1,0 +1,129 @@
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 09828be17..3bafca3a8 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -823,7 +823,9 @@ void Arm64Emitter::FillStaticRegs(FillStaticRegOptions Options) {
+     msr(ARMEmitter::SystemRegister::NZCV, TmpReg);
+   }
+ 
+-  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = Options.FPRs});
++  // On Linux ARM64, syscalls discard SVE predicate registers even when NEON V-regs are preserved.
++  // Always restore FEX's constant SVE predicate registers when filling static registers.
++  FillSpecialRegs(TmpReg, TmpReg2, {.SetFIZ = true, .SetPredRegs = true});
+ 
+   if (Options.FPRs) {
+     if (EmitterCTX->HostFeatures.SupportsAVX() && EmitterCTX->HostFeatures.SupportsSVE256()) {
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 1fb812a54..a3aa0dbb5 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -383,6 +383,9 @@ void Dispatcher::EmitDispatcher() {
+   }
+ 
+   {
++    SignalHandlerReturnEntry = GetCursorAddress<uint64_t>();
++    // Ensure SVE predicate constants are live before faulting into HandleSIGILL so RestoreContext returns with valid predicates.
++    FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
+     SignalHandlerReturnAddress = GetCursorAddress<uint64_t>();
+ 
+     // Now to get back to our old location we need to do a fault dance
+@@ -391,6 +394,8 @@ void Dispatcher::EmitDispatcher() {
+   }
+ 
+   {
++    SignalHandlerReturnEntryRT = GetCursorAddress<uint64_t>();
++    FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
+     SignalHandlerReturnAddressRT = GetCursorAddress<uint64_t>();
+ 
+     // Now to get back to our old location we need to do a fault dance
+@@ -436,6 +441,7 @@ void Dispatcher::EmitDispatcher() {
+       blr(ARMEmitter::Reg::r2);
+     }
+ 
++    FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
+     PauseReturnInstruction = GetCursorAddress<uint64_t>();
+     // Fault to start running again
+     hlt(0);
+@@ -2787,7 +2793,9 @@ SignalDelegatorConfig Dispatcher::MakeSignalDelegatorConfig() const {
+ 
+     .AbsoluteLoopTopAddress = AbsoluteLoopTopAddress,
+     .AbsoluteLoopTopAddressFillSRA = AbsoluteLoopTopAddressFillSRA,
++    .SignalHandlerReturnEntry = SignalHandlerReturnEntry,
+     .SignalHandlerReturnAddress = SignalHandlerReturnAddress,
++    .SignalHandlerReturnEntryRT = SignalHandlerReturnEntryRT,
+     .SignalHandlerReturnAddressRT = SignalHandlerReturnAddressRT,
+ 
+     .PauseReturnInstruction = PauseReturnInstruction,
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 649d5f755..438a75452 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -85,7 +85,9 @@ private:
+   uint64_t ThreadDispatchCPUIDHandler {};
+   uint64_t ThreadDispatchRemoveCodeEntry {};
+   uint64_t ExitFunctionLinkerAddress {};
++  uint64_t SignalHandlerReturnEntry {};
+   uint64_t SignalHandlerReturnAddress {};
++  uint64_t SignalHandlerReturnEntryRT {};
+   uint64_t SignalHandlerReturnAddressRT {};
+   uint64_t GuestSignal_SynchronousFault {};
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index d15ef9aee..314207941 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -233,12 +233,14 @@ DEF_OP(ProcessorID) {
+   // We always need to spill x8 since we can't know if it is live at this SSA location
+   uint32_t SpillMask = 1U << 8;
+ 
++  const bool NeedSpillFPRs = CTX->HostFeatures.SupportsSVE256();
++
+   // Ordering is incredibly important here
+   // We must spill any overlapping registers first THEN claim we are in a syscall without invalidating state at all
+   // Only spill the registers that intersect with our usage
+   SpillStaticRegs(TMP1, {
+                           .GPRSpillMask = SpillMask,
+-                          .FPRs = false,
++                          .FPRs = NeedSpillFPRs,
+                         });
+ 
+   // Now that we are spilled, store in the state that we are in a syscall
+@@ -281,7 +283,7 @@ DEF_OP(ProcessorID) {
+     .OptionalReg = ARMEmitter::Reg::r8,
+     .OptionalReg2 = ARMEmitter::Reg::r2,
+     .GPRFillMask = SpillMask,
+-    .FPRs = false,
++    .FPRs = NeedSpillFPRs,
+   });
+ 
+   // Now the registers we've spilled are back in their original host registers
+diff --git a/FEXCore/include/FEXCore/Core/SignalDelegator.h b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+index 4386f0c9d..bcfabad40 100644
+--- a/FEXCore/include/FEXCore/Core/SignalDelegator.h
++++ b/FEXCore/include/FEXCore/Core/SignalDelegator.h
+@@ -34,7 +34,9 @@ struct SignalDelegatorConfig {
+   uint64_t AbsoluteLoopTopAddressFillSRA {};
+ 
+   // Signal return pointers.
++  uint64_t SignalHandlerReturnEntry {};
+   uint64_t SignalHandlerReturnAddress {};
++  uint64_t SignalHandlerReturnEntryRT {};
+   uint64_t SignalHandlerReturnAddressRT {};
+ 
+   // Pause handlers.
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+index 9e6820bf6..7223ec3c3 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.h
+@@ -124,9 +124,9 @@ public:
+ 
+     SignalHandlerReturnFunc SignalHandlerReturn {};
+     if (RT) {
+-      SignalHandlerReturn = reinterpret_cast<SignalHandlerReturnFunc>(Config.SignalHandlerReturnAddressRT);
++      SignalHandlerReturn = reinterpret_cast<SignalHandlerReturnFunc>(Config.SignalHandlerReturnEntryRT);
+     } else {
+-      SignalHandlerReturn = reinterpret_cast<SignalHandlerReturnFunc>(Config.SignalHandlerReturnAddress);
++      SignalHandlerReturn = reinterpret_cast<SignalHandlerReturnFunc>(Config.SignalHandlerReturnEntry);
+     }
+ 
+     SignalHandlerReturn();

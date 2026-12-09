@@ -1,0 +1,29 @@
+#!/bin/sh
+# Fetch the x86 root image once, check it, and mount it. Run by
+# denial-fex-guestos.service, as root.
+set -eu
+. /usr/lib/denial-fex-guestos/image.conf
+dir=/var/lib/denial-fex-guestos
+image=$dir/$IMAGE_NAME
+mkdir -p "$dir"
+
+if [ ! -e "$image" ]; then
+	echo "fetching $IMAGE_URL ($IMAGE_SIZE bytes)"
+	curl -fsSL --retry 60 --retry-delay 10 --retry-all-errors -C - -o "$image.part" "$IMAGE_URL"
+	[ "$(stat -c %s "$image.part")" = "$IMAGE_SIZE" ] || {
+		echo "size differs from the pinned one; starting over next time" >&2
+		rm -f "$image.part"; exit 1; }
+	echo "$IMAGE_SHA256  $image.part" | sha256sum -c --quiet || {
+		echo "SHA-256 differs from the pinned one; deleted" >&2
+		rm -f "$image.part"; exit 1; }
+	mv "$image.part" "$image"
+	sync
+fi
+
+# An image an older version pinned. Still mounted, it stays in use until
+# the next boot; the disk space comes back then.
+for old in "$dir"/*.ero "$dir"/*.ero.part; do
+	case $old in "$image"|"$image.part") ;; *) rm -f "$old" ;; esac
+done
+
+systemctl start --no-block 'usr-share-guestos-fex\x2dmesa.mount'

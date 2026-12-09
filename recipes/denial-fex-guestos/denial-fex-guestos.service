@@ -1,0 +1,15 @@
+[Unit]
+Description=Fetch the x86 root for Steam's FEX tool
+# Not part of booting: a first download takes minutes and nothing waits for
+# it. No network-online.target either (on many phones nothing reaches it):
+# curl retries until the network is up.
+DefaultDependencies=no
+After=sysinit.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/denial-fex-guestos/fetch
+Nice=10
+IOSchedulingClass=idle

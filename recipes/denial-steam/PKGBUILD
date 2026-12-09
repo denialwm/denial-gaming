@@ -1,0 +1,39 @@
+# Valve's ARM64 Steam client, installed from Valve on first start: this
+# package holds no Valve file. Build: tools/pack denial-steam
+#
+# - /usr/bin/steam: on first start fetches the linuxarm64 client from
+#   Valve's manifest and GTK 2 and the tray libraries from Valve's arm64
+#   Steam Runtime, each checked against Valve's SHA-256, into
+#   ~/.local/share/Steam. Then the ~/.steam links (sdk32 and sdk64 too, which
+#   Proton needs) and the client, restarted when it updates itself.
+# - Windows games: Steam runs them through its own FEX tool (app 3127680),
+#   SteamLinuxRuntime_4 and Proton, which it downloads itself. They need the
+#   x86 root denial-fex-guestos provides.
+# - ntsync loads at boot: Wine and Proton use /dev/ntsync when it is there.
+pkgname=denial-steam
+pkgver=1
+pkgrel=1
+pkgdesc="Installer and launcher for Valve's ARM64 Steam client"
+url="https://store.steampowered.com/"
+arch=(aarch64)
+license=(MIT)
+# The client's own libraries, minus what it fetches (GTK 2, the tray).
+depends=(denial-fex-guestos denial-ffx python sh
+         alsa-lib at-spi2-core cairo dbus fontconfig freetype2 gdk-pixbuf2
+         glib2 libcups libdrm libglvnd libibus libx11 libxcomposite libxcursor
+         libxdamage libxext libxfixes libxi libxinerama libxkbcommon libxrandr
+         libxrender libxtst mesa nss openal pango lsof vulkan-icd-loader)
+optdepends=('libnotify: tells you on first start that the client is being installed'
+            'xorg-xwayland: the client is an X11 program')
+provides=(steam)
+conflicts=(steam)
+install=denial-steam.install
+source=(steam steam-bootstrap steam.desktop ntsync.conf)
+sha256sums=(SKIP SKIP SKIP SKIP)
+
+package() {
+  install -Dm755 steam "$pkgdir/usr/bin/steam"
+  install -Dm755 steam-bootstrap "$pkgdir/usr/lib/denial-steam/steam-bootstrap"
+  install -Dm644 steam.desktop "$pkgdir/usr/share/applications/steam.desktop"
+  install -Dm644 ntsync.conf "$pkgdir/usr/lib/modules-load.d/ntsync.conf"
+}

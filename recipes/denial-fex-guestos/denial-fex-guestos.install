@@ -1,0 +1,22 @@
+post_install() {
+  systemctl daemon-reload 2>/dev/null || return 0
+  . /usr/lib/denial-fex-guestos/image.conf
+  if [ ! -e "/var/lib/denial-fex-guestos/$IMAGE_NAME" ]; then
+    echo ":: fetching the x86 root (2.2 GB) in the background:"
+    echo "   journalctl -u denial-fex-guestos.service -f"
+  fi
+  systemctl start --no-block denial-fex-guestos.service
+}
+
+post_upgrade() {
+  post_install
+}
+
+pre_remove() {
+  systemctl stop 'usr-share-guestos-fex\x2dmesa.mount' denial-fex-guestos.service 2>/dev/null || true
+}
+
+post_remove() {
+  rm -rf /var/lib/denial-fex-guestos
+  systemctl daemon-reload 2>/dev/null || true
+}

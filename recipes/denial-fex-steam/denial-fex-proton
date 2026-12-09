@@ -1,0 +1,175 @@
+#!/usr/bin/python3 -I
+"""Steam compatibility tool: a Windows game through an x86 Proton, Steam
+Linux Runtime and our own FEX, the chain Steam builds with its FEX tool
+(app 3127680), with our FEX in its place.
+
+Steam runs this as  denial-fex-proton VERB COMMAND...  and nothing around
+it: the tool names no required tool, so Steam adds no FEX of its own. It
+then runs, as Valve's fex-compat-tool does:
+
+    FEX  SteamLinuxRuntime/_v2-entry-point --verb=VERB --  proton VERB COMMAND...
+
+Proton and the runtime are Steam's own downloads. Proton: DENIAL_PROTON (a
+folder name or path), else "Proton - Experimental", else the newest
+"Proton N". Steam installs them the first time a game runs with that
+Proton; run one game with it once.
+"""
+import json
+import os
+import re
+import sys
+
+TOOL = os.path.dirname(os.path.realpath(__file__))
+FEX_DEPOT = os.path.join(TOOL, "fex")
+GUEST_ROOT = "/usr/share/guestos/fex-mesa"
+
+
+def log(text):
+    print(f"denial-fex-proton: {text}", file=sys.stderr, flush=True)
+
+
+def vdf_values(path, key):
+    """Every "key" "value" pair with this key in a Valve KeyValues file."""
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return []
+    return re.findall(r'"' + re.escape(key) + r'"\s+"([^"]*)"', text)
+
+
+def libraries():
+    root = os.environ.get("STEAM_COMPAT_CLIENT_INSTALL_PATH") or os.path.expanduser("~/.local/share/Steam")
+    found = [root]
+    for path in vdf_values(os.path.join(root, "steamapps", "libraryfolders.vdf"), "path"):
+        if path not in found:
+            found.append(path)
+    return root, found
+
+
+def installed_app(libs, appid):
+    for lib in libs:
+        manifest = os.path.join(lib, "steamapps", f"appmanifest_{appid}.acf")
+        for installdir in vdf_values(manifest, "installdir"):
+            path = os.path.join(lib, "steamapps", "common", installdir)
+            if os.path.isdir(path):
+                return path
+    return None
+
+
+def proton_candidates(root, libs):
+    folders = [os.path.join(lib, "steamapps", "common") for lib in libs]
+    folders += [os.path.join(root, "compatibilitytools.d"), "/usr/share/steam/compatibilitytools.d"]
+    for folder in folders:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.exists(os.path.join(path, "proton")) and path != TOOL:
+                yield name, path
+
+
+def version_key(name):
+    return [int(n) for n in re.findall(r"\d+", name)]
+
+
+def find_proton(root, libs):
+    wanted = os.environ.get("DENIAL_PROTON")
+    candidates = dict(proton_candidates(root, libs))
+    if wanted:
+        if os.path.isdir(wanted):
+            return wanted
+        if wanted in candidates:
+            return candidates[wanted]
+        sys.exit(f"denial-fex-proton: DENIAL_PROTON={wanted}: no such Proton; have {sorted(candidates)}")
+    if "Proton - Experimental" in candidates:
+        return candidates["Proton - Experimental"]
+    numbered = sorted((n for n in candidates if re.fullmatch(r"Proton [\d.]+", n)), key=version_key)
+    if numbered:
+        return candidates[numbered[-1]]
+    sys.exit("denial-fex-proton: no Proton installed. Run one game with Proton Experimental once, "
+             "then choose Proton (Denial FEX) again.")
+
+
+def write_fex_config(data_path):
+    """Config.json from FEX's own template, as fex-compat-tool writes it."""
+    config_dir = os.path.join(data_path, "fex-emu")
+    os.makedirs(config_dir, exist_ok=True)
+    template = open(os.path.join(FEX_DEPOT, "ConfigTemplate.json")).read()
+    template = template.replace("@FEX_COMPAT_TOOL@", FEX_DEPOT).replace("@FEX_ROOTFS_PATH@", GUEST_ROOT)
+    path = os.path.join(config_dir, "Config.json")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    with open(path, "w") as out:
+        out.write(template)
+
+
+def write_app_config(data_path):
+    """Steam's per-game FEX options (STEAM_COMPAT_FEX_CONFIG, from the
+    client's CompatFexOptions) as a FEX app config, as fex-compat-tool does."""
+    config = {"Config": {}, "ThunksDB": {}}
+    for env, key in (("STEAM_FEX_TSOENABLED", "TSOEnabled"), ("STEAM_FEX_MULTIBLOCK", "Multiblock")):
+        try:
+            config["Config"][key] = bool(int(os.environ[env]))
+        except (KeyError, ValueError):
+            pass
+    options = os.environ.get("STEAM_COMPAT_FEX_CONFIG", "")
+    for key in ("TSOEnabled", "Multiblock"):
+        if f"{key}:" in options:
+            config["Config"][key] = "1" if f"{key}:1" in options else "0"
+    for key in ("GL", "Vulkan"):
+        if f"ThunksDB_{key}:" in options:
+            config["ThunksDB"][key] = "1" if f"ThunksDB_{key}:1" in options else "0"
+    path = os.path.join(data_path, "fex-emu", "AppConfig.json")
+    with open(path, "w") as out:
+        json.dump(config, out, indent=2)
+    return path
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    verb, command = sys.argv[1], sys.argv[2:]
+    if command[:1] == ["--"]:
+        command = command[1:]
+    data_path = os.environ.get("STEAM_COMPAT_DATA_PATH")
+    if not data_path:
+        sys.exit("denial-fex-proton: no STEAM_COMPAT_DATA_PATH; Steam runs this tool")
+    if not os.path.exists(os.path.join(GUEST_ROOT, "graphics_provider.json")):
+        sys.exit(f"denial-fex-proton: no x86 root in {GUEST_ROOT} yet (denial-fex-guestos fetches it)")
+
+    root, libs = libraries()
+    proton = find_proton(root, libs)
+    runtime_id = (vdf_values(os.path.join(proton, "toolmanifest.vdf"), "require_tool_appid") or ["4183110"])[0]
+    runtime = installed_app(libs, runtime_id)
+    if not runtime:
+        sys.exit(f"denial-fex-proton: {os.path.basename(proton)} needs Steam's runtime app {runtime_id}, "
+                 "which is not installed. Run one game with that Proton once.")
+    log(f"{verb}: FEX {FEX_DEPOT}, runtime {runtime}, {proton}")
+
+    env = os.environ
+    write_fex_config(data_path)
+    if "FEX_APP_CONFIG" not in env:
+        env["FEX_APP_CONFIG"] = write_app_config(data_path)
+    env["FEX_PORTABLE"] = "1"
+    env.setdefault("tu_override_uncached_as_cache_coherent", "true")
+    env["STEAM_COMPAT_MACHINE_ARCHITECTURE"] = "aarch64-linux-gnu"
+    env["STEAM_COMPAT_EMULATOR"] = os.path.join(FEX_DEPOT, "emulator.json")
+    env.setdefault("STEAM_COMPAT_GRAPHICS_PROVIDER", os.path.join(GUEST_ROOT, "graphics_provider.json"))
+    # The container shows only the tools Steam names here; Steam named only
+    # this one, so add the runtime and Proton.
+    paths = [p for p in env.get("STEAM_COMPAT_TOOL_PATHS", "").split(":") if p]
+    env["STEAM_COMPAT_TOOL_PATHS"] = ":".join([proton, runtime] + [p for p in paths if p not in (proton, runtime)])
+    env.pop("LD_PRELOAD", None)
+
+    fex = os.path.join(FEX_DEPOT, "usr", "bin", "FEX")
+    argv = [fex, os.path.join(runtime, "_v2-entry-point"), f"--verb={verb}", "--",
+            os.path.join(proton, "proton"), verb] + command
+    os.execv(fex, argv)
+
+
+if __name__ == "__main__":
+    main()

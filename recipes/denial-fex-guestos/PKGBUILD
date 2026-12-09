@@ -1,0 +1,39 @@
+# The x86 root Steam's FEX tool (app 3127680) runs games in: it looks for
+# /usr/share/guestos/fex-mesa with a graphics_provider.json. Build:
+# tools/pack denial-fex-guestos
+#
+# The root is FEX's official ArchLinux image with x86 Mesa (Turnip, RADV and
+# the rest), fetched from rootfs.fex-emu.gg after install, never packaged.
+# It stays an EroFS image (2.2 GB on disk) and the kernel mounts it read-only
+# at /usr/share/guestos/fex-mesa; unpacked it would take 4.4 GB.
+# - denial-fex-guestos.service fetches it once (checked against the SHA-256
+#   in image.conf) into /var/lib/denial-fex-guestos and starts the mount. It
+#   runs at every boot and returns at once when the image is there.
+# - The mount needs a kernel with erofs and LZ4 (CONFIG_EROFS_FS_ZIP).
+# - A root already unpacked by hand in that folder wins: nothing mounts over
+#   it. Delete it to switch to the image.
+pkgname=denial-fex-guestos
+pkgver=2026.08.11
+pkgrel=1
+pkgdesc="x86 root for Steam's FEX compatibility tool, fetched from FEX on install"
+url="https://rootfs.fex-emu.gg/"
+arch=(any)
+license=(MIT)
+depends=(curl systemd)
+install=denial-fex-guestos.install
+source=(fetch image.conf denial-fex-guestos.service 'usr-share-guestos-fex\x2dmesa.mount')
+sha256sums=(SKIP SKIP SKIP SKIP)
+
+package() {
+  local units=usr/lib/systemd/system mount='usr-share-guestos-fex\x2dmesa.mount'
+  . ./image.conf
+  install -Dm755 fetch "$pkgdir/usr/lib/denial-fex-guestos/fetch"
+  install -Dm644 image.conf "$pkgdir/usr/lib/denial-fex-guestos/image.conf"
+  install -Dm644 denial-fex-guestos.service "$pkgdir/$units/denial-fex-guestos.service"
+  sed "s|@IMAGE_NAME@|$IMAGE_NAME|g" "$mount" > "$pkgdir/$units/$mount"
+  chmod 644 "$pkgdir/$units/$mount"
+  # On with the package, no enabling: a user who installs it gets the root.
+  install -d "$pkgdir/$units/multi-user.target.wants" "$pkgdir/usr/share/guestos/fex-mesa"
+  ln -s ../denial-fex-guestos.service "$pkgdir/$units/multi-user.target.wants/"
+  ln -s "../$mount" "$pkgdir/$units/multi-user.target.wants/"
+}

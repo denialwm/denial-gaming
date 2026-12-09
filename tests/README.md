@@ -10,6 +10,9 @@ llvm-mingw (`tools/llvm-mingw`) or gcc.
 | `d3d/d3d11test.cpp` | DXVK: device, swapchain, clears for 5 s, prints adapter and fps | `x86_64-w64-mingw32-clang++ -O2 -static d3d11test.cpp -ld3d11 -ldxgi` |
 | `npu/qnn-conv.c` | The Hexagon NPU through QNN: FP16 or INT8 3x3 convolutions (16 channels), LAYERS chained in one graph, against a CPU reference. aarch64 | see below |
 | `npu/fsr4-npu.c`, `npu/fsr4-gpu.c` | FSR 4's INT8 network on the Hexagon NPU, built from the op list `fsr4/tools/qnn_graph.py` exports, against the NumPy reference; with `frame`, the whole frame: prepass and final pass on the GPU (Vulkan), network on the NPU, dma-bufs between them. aarch64 | as qnn-conv, plus Vulkan |
+| `fex-smc/xpatch.c` | FEX: code written into a child through `/proc/PID/mem` reaches the child (cross-process SMC) | `gcc -O2 -static` |
+| `fex-smc/tfint3.c` | FEX: int3 under the trap flag gives the same signal as native | `gcc -O2 -static` |
+| `aion2/` | Not a program: scripts and the handoff for AION 2's crash under FEX on the Pad 4 (README.md) | |
 | `d3d/d3d12test.cpp` | vkd3d-proton: the same on D3D12, plus feature level and shader model | `x86_64-w64-mingw32-clang++ -O2 -static d3d12test.cpp -ld3d12 -ldxgi -ldxguid` |
 
 Every program prints the same prime count and hash on every architecture.

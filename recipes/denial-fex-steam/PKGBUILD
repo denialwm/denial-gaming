@@ -1,0 +1,92 @@
+# Our FEX as a Steam compatibility tool: "Proton (Denial FEX)" in a game's
+# Compatibility menu runs it through an x86 Proton, Steam Linux Runtime and
+# this FEX, in place of Steam's own FEX tool (app 3127680). Build:
+# tools/pack denial-fex-steam
+#
+# Steam hard-wires its FEX tool under Steam Linux Runtime 2.0 to 4.0 by app
+# id, and a tool in compatibilitytools.d can name the tools it needs only by
+# app id, so no tool can stand in for that layer. This one needs no tool,
+# and its script (denial-fex-proton) chains FEX, the runtime and Proton the
+# way Valve's fex-compat-tool does. It lives in
+# /usr/share/steam/compatibilitytools.d, where Steam looks and never writes.
+#
+# FEX is built for Steam (BUILD_STEAM_SUPPORT: FEXCompatTool and
+# FEXServerManager, Valve's depot layout) with denial-fex's patches.
+pkgname=denial-fex-steam
+_tag=FEX-2612
+pkgver=2612
+pkgrel=1
+pkgdesc="FEX with our patches as a Steam compatibility tool for x86 Proton"
+url="https://fex-emu.com/"
+arch=(aarch64)
+license=(MIT)
+depends=(denial-fex-guestos python)
+makedepends=(clang lld llvm cmake ninja python git)
+options=(!strip !debug !lto)
+# path in the FEX tree, source name
+_submodules=(
+  External/jemalloc_glibc:jemalloc_glibc
+  External/rpmalloc:rpmalloc
+  External/unordered_dense:unordered_dense
+  External/xxhash:xxhash
+  External/fmt:fmt
+  External/range-v3:range-v3
+  External/drm-headers:drm-headers
+  Source/Common/cpp-optparse:cpp-optparse
+)
+source=("FEX::git+https://github.com/FEX-Emu/FEX.git#tag=$_tag"
+        "jemalloc_glibc::git+https://github.com/FEX-Emu/jemalloc.git"
+        "rpmalloc::git+https://github.com/FEX-Emu/rpmalloc.git"
+        "unordered_dense::git+https://github.com/martinus/unordered_dense.git"
+        "xxhash::git+https://github.com/Cyan4973/xxHash.git"
+        "fmt::git+https://github.com/fmtlib/fmt.git"
+        "range-v3::git+https://github.com/ericniebler/range-v3.git"
+        "drm-headers::git+https://github.com/FEX-Emu/drm-headers.git"
+        "cpp-optparse::git+https://github.com/Sonicadvance1/cpp-optparse"
+        cross-process-smc.patch  # a link to denial-fex's
+        compatibilitytool.vdf toolmanifest.vdf denial-fex-proton)
+sha256sums=(SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP SKIP)
+. "$startdir/../../cross.sh"
+
+prepare() {
+  cd FEX
+  local entry path name
+  for entry in "${_submodules[@]}"; do
+    path=${entry%%:*} name=${entry##*:}
+    git submodule init "$path"
+    git config "submodule.$path.url" "$srcdir/$name"
+    git -c protocol.file.allow=always submodule update "$path"
+  done
+  # A rebuild reuses this tree: start from the tag again.
+  git reset -q --hard && git clean -qfd
+  git apply "$srcdir/cross-process-smc.patch"
+  cmake_toolchain "$srcdir/toolchain.cmake"
+}
+
+build() {
+  cmake -S FEX -B build -G Ninja \
+    -D CMAKE_TOOLCHAIN_FILE="$srcdir/toolchain.cmake" \
+    -D CMAKE_BUILD_TYPE=Release \
+    -D CMAKE_INSTALL_PREFIX=/usr \
+    -D BUILD_STEAM_SUPPORT=ON \
+    -D BUILD_TESTING=OFF \
+    -D BUILD_FEXCONFIG=OFF \
+    -D BUILD_THUNKS=OFF \
+    -D ENABLE_CCACHE=OFF \
+    -D ENABLE_LTO=OFF \
+    -D TUNE_CPU=generic
+  cmake --build build
+}
+
+package() {
+  local tool=$pkgdir/usr/share/steam/compatibilitytools.d/denial-fex-proton
+  DESTDIR="$srcdir/depot" cmake --install build
+  install -d "$tool"
+  cp -a "$srcdir/depot/." "$tool/fex/"
+  # Steam reads only the tool's own manifest; FEX's depot one would mislead.
+  rm "$tool/fex/toolmanifest.vdf"
+  llvm-strip --strip-unneeded "$tool"/fex/FEXCompatTool "$tool"/fex/usr/bin/*
+  install -Dm644 -t "$tool" compatibilitytool.vdf toolmanifest.vdf
+  install -Dm755 denial-fex-proton "$tool/denial-fex-proton"
+  install -Dm644 FEX/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

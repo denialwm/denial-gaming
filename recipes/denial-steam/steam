@@ -1,0 +1,66 @@
+#!/bin/sh
+# Valve's linuxarm64 Steam client. The first start installs it from Valve
+# into ~/.local/share/Steam (about 500 MB to download); from then on the
+# client updates itself. GTK 2 and the tray libraries come from Valve's arm64
+# Steam Runtime into Steam/runtime-libs.
+#   DENIAL_STEAM_BETA=1 steam   installs the public beta instead
+root=${XDG_DATA_HOME:-$HOME/.local/share}/Steam
+bootstrap=/usr/lib/denial-steam/steam-bootstrap
+
+tell() {
+	echo "steam: $1" >&2
+	command -v notify-send >/dev/null && notify-send -a Steam -i steam Steam "$1" 2>/dev/null
+	return 0
+}
+
+if [ "$(getconf PAGESIZE)" != 4096 ]; then
+	tell "Valve's ARM64 client needs a kernel with 4 KiB pages; this one has $(getconf PAGESIZE)-byte pages."
+	exit 1
+fi
+
+if [ ! -x "$root/steamrtarm64/steam" ]; then
+	tell "Installing Valve's Steam client (about 500 MB). It opens when done."
+	"$bootstrap" client "$root" || { tell "Installing Valve's Steam client failed."; exit 1; }
+fi
+if [ ! -e "$root/runtime-libs/libgtk-x11-2.0.so.0" ]; then
+	"$bootstrap" runtime-libs "$root" || { tell "Fetching Steam's GTK 2 libraries failed."; exit 1; }
+fi
+
+# The links Valve's steam.sh makes. sdk32 and sdk64 hold the x86 steamclient
+# that Proton's lsteamclient loads; without them it asserts. A real folder
+# in place of a link is someone else's: leave it.
+mkdir -p "$HOME/.steam"
+link() {
+	[ -d "$2" ] && [ ! -L "$2" ] && return
+	ln -sfn "$1" "$2"
+}
+link "$root" "$HOME/.steam/root"
+link "$root" "$HOME/.steam/steam"
+link "$root/linuxarm64" "$HOME/.steam/sdkarm64"
+link "$root/steamrtarm64" "$HOME/.steam/bin64"
+link "$root/linux64" "$HOME/.steam/sdk64"
+link "$root/linux32" "$HOME/.steam/sdk32"
+
+# The desktop file's icon, from the client itself.
+icon=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/128x128/apps/steam.png
+if [ ! -e "$icon" ] && [ -e "$root/public/steam_tray_posix.png" ]; then
+	mkdir -p "${icon%/*}" && cp "$root/public/steam_tray_posix.png" "$icon"
+fi
+
+export LD_LIBRARY_PATH="$root/runtime-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export SDL_JOYSTICK_DISABLE_UDEV=1 GTK_IM_MODULE=xim
+# Pick up Denial's FidelityFX NPU shims when denial-ffx is installed.
+if [ -r /etc/profile.d/denial-ffx.sh ]; then
+	. /etc/profile.d/denial-ffx.sh
+fi
+cd "$root/steamrtarm64" || exit 1
+# 42 asks for a restart after an update; five quick ones in a row is a loop.
+quick=0
+while :; do
+	start=$(date +%s)
+	./steam "$@"
+	status=$?
+	[ "$status" -eq 42 ] || exit "$status"
+	if [ $(( $(date +%s) - start )) -lt 60 ]; then quick=$((quick + 1)); else quick=0; fi
+	[ "$quick" -lt 5 ] || { echo "steam: five restarts within a minute each; stopping" >&2; exit 42; }
+done

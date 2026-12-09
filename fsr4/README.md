@@ -165,6 +165,29 @@ on the Pad 4 at full GPU clock (5 ms GPU, 4.2 ms NPU), History at 63.1 dB
 against AMD's. `tools/frame_data.py DUMPDIR OUTDIR` writes the frame's
 inputs and references it checks against.
 
+## AMD's own FSR 4 on the Adreno
+
+The sample offers FSR 4 only on AMD GPUs. `amd_fidelityfx_upscaler_dx12.dll`
+gates its INT8 provider at `0x180008d70`: AMD's private kernel driver data
+(`D3DKMTQueryAdapterInfo`) must name an RDNA 4 part, or the device id must
+be `0x7481`. A copy with that function returning true (`b0 01 c3` at file
+offset `0x8170`) runs the INT8 path on the Pad 4 under vkd3d-proton with no
+pipeline failures and no visible glitch. The other INT8 check
+(`0x180009790`) and context creation (`0x18001242f`) belong to the WMMA
+variant, which needs `amdxc64.dll` and does not build on Turnip.
+
+The sample's benchmark, 1280x705 to 1920x1058, 300 frames:
+
+| Upscaler | GPU time per frame | Rendered fps |
+|---|---|---|
+| FSR 3.1.5 | 3.2 ms | 24.3 |
+| AMD's FSR 4 INT8, all on the GPU | 15.0 ms (same with the GPU floor at 1.2 GHz) | 18.9 |
+| Ours: prepass and final on the GPU, network on the NPU | 5.0 ms GPU + 4.2 ms NPU | |
+
+AMD's figure also covers auto exposure and RCAS, which ours does not run
+yet (both are small). The network costs the Adreno about 10 ms a frame;
+on the NPU it costs the GPU nothing.
+
 `tools/passes.py DUMPDIR HASHES GLSLDIR` lists each dispatch, its shader and
 which resources and scratch ranges it changed. `tools/outline.py` prints a
 compact outline of one decompiled shader.

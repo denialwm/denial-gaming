@@ -1,0 +1,172 @@
+Thread 33 (Thread 0x7fffffffe6e0 (LWP 27720) "FEX:DiskCache"):
+#0  0x0000ffffa6d51c68 in ?? () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000ffffa6d45074 in ?? () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#2  0x0000ffffa6d45424 in ?? () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#3  0x0000ffffa6d47ddc in pthread_cond_wait () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#4  0x0000ffffa7091458 in std::condition_variable::wait(std::unique_lock<std::mutex>&) () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libstdc++.so.6
+#5  0x0000aaaadbda3884 in ?? ()
+#6  0x0000aaaadbda3608 in ?? ()
+Thread 32 (Thread 0x7ffffffce6e0 (LWP 27721) "FEX:SMCListen"):
+#0  0x0000ffffa6d51c68 in ?? () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000ffffa6d45074 in ?? () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#2  0x0000ffffa6d450b8 in ?? () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#3  0x0000ffffa6db0720 in accept4 () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#4  0x0000aaaadbdc7090 in ?? ()
+Thread 31 (Thread 0x7ffff3f916e0 (LWP 27733) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 30 (Thread 0x7ffff3f616e0 (LWP 27734) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 29 (Thread 0x7ffff3f216e0 (LWP 27741) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 28 (Thread 0x7ffff3b006e0 (LWP 27742) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 27 (Thread 0x7ffff3ad06e0 (LWP 27743) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 26 (Thread 0x7ffff3aa06e0 (LWP 27744) "AION2.exe"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 25 (Thread 0x7ffff3a706e0 (LWP 27748) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 24 (Thread 0x7ffff3a406e0 (LWP 27756) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 23 (Thread 0x7ffff2e8d6e0 (LWP 27811) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbd4f6d0 in ?? ()
+#3  0x000080025a180190 in ?? ()
+Thread 22 (Thread 0x7ffff2e5d6e0 (LWP 27822) "AION2.exe"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 21 (Thread 0x7ffff2e2d6e0 (LWP 27826) "AION2.exe"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 20 (Thread 0x7ffff2dfd6e0 (LWP 27827) "AION2.exe"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 19 (Thread 0x7ffff2dcd6e0 (LWP 27828) "AION2.exe"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 18 (Thread 0x7ffff2d9d6e0 (LWP 27829) "AION2.exe"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 17 (Thread 0x7ffff2d6d6e0 (LWP 27830) "AION2.exe"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 16 (Thread 0x7ffff2d3d6e0 (LWP 27831) "wine_threadpool"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 15 (Thread 0x7ffff0cce6e0 (LWP 27832) "wine_threadpool"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 14 (Thread 0x7ffff0c9e6e0 (LWP 27833) "wine_threadpool"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 13 (Thread 0x7ffff0c6e6e0 (LWP 27834) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 12 (Thread 0x7ffff0c3e6e0 (LWP 27835) "AION2.exe"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 11 (Thread 0x7ffff01fe6e0 (LWP 27836) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 10 (Thread 0x7ffff01ce6e0 (LWP 27838) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 9 (Thread 0x7ffff016e6e0 (LWP 27840) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 8 (Thread 0x7ffff013e6e0 (LWP 27841) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 7 (Thread 0x7ffff019e6e0 (LWP 27856) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbd4f6d0 in ?? ()
+#3  0x000080025a180190 in ?? ()
+Thread 6 (Thread 0x7ffff00de6e0 (LWP 27861) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbca54c8 in ?? ()
+#3  0x000080025a180274 in ?? ()
+Thread 5 (Thread 0x7ffff010e6e0 (LWP 27875) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbd4f6d0 in ?? ()
+#3  0x000080025a180190 in ?? ()
+Thread 4 (Thread 0x7ffff007e6e0 (LWP 27876) "wine_threadpool"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbca93bc in ?? ()
+#2  0x0000aaaadbd4f6d0 in ?? ()
+#3  0x000080025a180190 in ?? ()
+Thread 3 (Thread 0x7ffff00ae6e0 (LWP 27893) "AION2.exe"):
+#0  0x0000aaaadbe11e30 in ?? ()
+#1  0x0000aaaadbddae58 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 2 (Thread 0x7ffff004e6e0 (LWP 27897) "AION2.exe"):
+#0  0x0000aaaadbe11ba4 in ?? ()
+#1  0x0000aaaadbddadd8 in ?? ()
+#2  0x0000aaaadbdd7730 in ?? ()
+#3  0x000080025a180564 in ?? ()
+Thread 1 (Thread 0xffffa72e2020 (LWP 27718) "AION2.exe"):
+#0  0x0000ffffa6dac564 in syscall () from target:/usr/lib/pressure-vessel/overrides/lib/aarch64-linux-gnu/libc.so.6
+#1  0x0000aaaadbcaa3e4 in ?? ()
+#2  0x0000aaaadbdc7740 in ?? ()
+#3  0x0000aaaadbdee420 in ?? ()
+#4  0x0000aaaadbddadd8 in ?? ()
+#5  0x0000aaaadbdd7730 in ?? ()
+#6  0x000080025a180564 in ?? ()

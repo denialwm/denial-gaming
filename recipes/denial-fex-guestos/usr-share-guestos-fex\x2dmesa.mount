@@ -1,0 +1,13 @@
+[Unit]
+Description=x86 root for Steam's FEX tool
+# Only once the image is there, and never over a root someone unpacked by
+# hand into the same folder.
+ConditionPathExists=/var/lib/denial-fex-guestos/@IMAGE_NAME@
+ConditionDirectoryNotEmpty=!/usr/share/guestos/fex-mesa
+RequiresMountsFor=/var/lib/denial-fex-guestos
+
+[Mount]
+What=/var/lib/denial-fex-guestos/@IMAGE_NAME@
+Where=/usr/share/guestos/fex-mesa
+Type=erofs
+Options=ro,nodev,nofail

@@ -1,0 +1,376 @@
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index dd2c18303..08783b266 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -15,6 +15,7 @@ $end_info$
+ #include "PortabilityInfo.h"
+ #include "ELFCodeLoader.h"
+ #include "VDSO_Emulation.h"
++#include "LinuxSyscalls/CrossProcessSMC.h"
+ #include "LinuxSyscalls/GdbServer.h"
+ #include "LinuxSyscalls/LinuxAllocator.h"
+ #include "LinuxSyscalls/Syscalls.h"
+@@ -602,6 +603,7 @@ int main(int argc, char** argv, char** const envp) {
+   // Create a thread without a RIP or stack pointer setup initially.
+   auto ParentThread = SyscallHandler->TM.CreateThread();
+   SyscallHandler->TM.TrackThread(ParentThread);
++  FEX::HLE::CrossProcessSMC::Start(SyscallHandler.get());
+   SignalDelegation->RegisterTLSState(ParentThread);
+   ThunkHandler->RegisterTLSState(ParentThread);
+ 
+diff --git a/Source/Tools/LinuxEmulation/CMakeLists.txt b/Source/Tools/LinuxEmulation/CMakeLists.txt
+index 715a8f132..f944dea87 100644
+--- a/Source/Tools/LinuxEmulation/CMakeLists.txt
++++ b/Source/Tools/LinuxEmulation/CMakeLists.txt
+@@ -9,6 +9,7 @@ add_library(LinuxEmulation STATIC
+   LinuxSyscalls/GdbServer.cpp
+   LinuxSyscalls/EmulatedFiles/EmulatedFiles.cpp
+   LinuxSyscalls/FaultSafeUserMemAccess.cpp
++  LinuxSyscalls/CrossProcessSMC.cpp
+   LinuxSyscalls/FileManagement.cpp
+   LinuxSyscalls/LinuxAllocator.cpp
+   LinuxSyscalls/Seccomp/SeccompEmulator.cpp
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/CrossProcessSMC.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/CrossProcessSMC.cpp
+new file mode 100644
+index 000000000..9e2a6c399
+--- /dev/null
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/CrossProcessSMC.cpp
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: MIT
++// Denial patch: code written into a process by another process.
++// See CrossProcessSMC.h.
++#include "LinuxSyscalls/CrossProcessSMC.h"
++#include "LinuxSyscalls/Syscalls.h"
++
++#include <FEXCore/Utils/Threads.h>
++
++#include <cerrno>
++#include <cstddef>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <sys/socket.h>
++#include <sys/syscall.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++namespace FEX::HLE::CrossProcessSMC {
++namespace {
++  struct Message {
++    uint64_t Address;
++    uint64_t Length;
++  };
++
++  FEX::HLE::SyscallHandler* Handler {};
++  int ListenFD {-1};
++  fextl::unique_ptr<FEXCore::Threads::Thread> ListenThread;
++
++  socklen_t MakeAddress(pid_t pid, sockaddr_un* Addr) {
++    memset(Addr, 0, sizeof(*Addr));
++    Addr->sun_family = AF_UNIX;
++    // Abstract name: leading NUL, no file, gone with the socket.
++    int n = snprintf(Addr->sun_path + 1, sizeof(Addr->sun_path) - 1, "FEX-SMC-%d", pid);
++    return offsetof(sockaddr_un, sun_path) + 1 + n;
++  }
++
++  void Invalidate(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Length) {
++    if (Handler->SMCChecks != FEXCore::Config::CONFIG_SMC_NONE && Length) {
++      Handler->TM.InvalidateGuestCodeRange(Thread, Address, Length);
++    }
++  }
++
++  void* ListenLoop(void*) {
++    while (true) {
++      int fd = accept4(ListenFD, nullptr, nullptr, SOCK_CLOEXEC);
++      if (fd < 0) {
++        if (errno == EINTR || errno == ECONNABORTED) {
++          continue;
++        }
++        return nullptr;
++      }
++      Message Msg;
++      while (true) {
++        ssize_t n = recv(fd, &Msg, sizeof(Msg), 0);
++        if (n != sizeof(Msg)) {
++          break;
++        }
++        Invalidate(nullptr, Msg.Address, Msg.Length);
++        char Ack = 1;
++        if (send(fd, &Ack, 1, MSG_NOSIGNAL) != 1) {
++          break;
++        }
++      }
++      close(fd);
++    }
++  }
++
++  void Notify(pid_t pid, uint64_t Address, uint64_t Length) {
++    if (pid <= 0 || !Length) {
++      return;
++    }
++    if (pid == ::getpid()) {
++      Invalidate(nullptr, Address, Length);
++      return;
++    }
++    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++      return;
++    }
++    sockaddr_un Addr;
++    socklen_t Len = MakeAddress(pid, &Addr);
++    // A target that is not FEX has no listener: connect fails at once.
++    int Connected = connect(fd, reinterpret_cast<sockaddr*>(&Addr), Len);
++    if (Connected == 0) {
++      timeval Timeout {0, 200 * 1000};
++      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &Timeout, sizeof(Timeout));
++      Message Msg {Address, Length};
++      if (send(fd, &Msg, sizeof(Msg), MSG_NOSIGNAL) == sizeof(Msg)) {
++        char Ack;
++        (void)recv(fd, &Ack, 1, 0);
++      }
++    }
++    close(fd);
++  }
++
++  // "/proc/123/mem" or "/proc/123/task/456/mem" -> 123, else 0.
++  pid_t ProcMemPID(int fd) {
++    char Link[64];
++    snprintf(Link, sizeof(Link), "/proc/self/fd/%d", fd);
++    char Path[128];
++    ssize_t n = readlink(Link, Path, sizeof(Path) - 1);
++    if (n <= 0) {
++      return 0;
++    }
++    Path[n] = 0;
++    if (strncmp(Path, "/proc/", 6) != 0) {
++      return 0;
++    }
++    char* End;
++    long pid = strtol(Path + 6, &End, 10);
++    if (End == Path + 6 || pid <= 0) {
++      return 0;
++    }
++    if (strcmp(End, "/mem") == 0) {
++      return pid;
++    }
++    if (strncmp(End, "/task/", 6) == 0) {
++      char* TaskEnd;
++      (void)strtol(End + 6, &TaskEnd, 10);
++      if (TaskEnd != End + 6 && strcmp(TaskEnd, "/mem") == 0) {
++        return pid;
++      }
++    }
++    return 0;
++  }
++} // namespace
++
++void Start(FEX::HLE::SyscallHandler* _Handler) {
++  Handler = _Handler;
++  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++  if (fd < 0) {
++    return;
++  }
++  sockaddr_un Addr;
++  pid_t pid = ::getpid();
++  socklen_t Len = MakeAddress(pid, &Addr);
++  if (bind(fd, reinterpret_cast<sockaddr*>(&Addr), Len) != 0 || listen(fd, 16) != 0) {
++    close(fd);
++    return;
++  }
++  Handler->FM.TrackFEXFD(fd);
++  ListenFD = fd;
++  ListenThread = FEXCore::Threads::Thread::Create(ListenLoop, nullptr, {.Internal = true}, "FEX:SMCListen");
++  if (ListenThread) {
++    ListenThread->detach();
++  }
++}
++
++void AfterForkChild() {
++  // The listener thread did not survive the fork and the socket is bound to
++  // the parent's pid. FEX runs vfork as a real fork, so the child always has
++  // its own memory and needs its own listener.
++  if (ListenFD < 0) {
++    return;
++  }
++  Handler->FM.RemoveFEXFD(ListenFD);
++  close(ListenFD);
++  ListenFD = -1;
++  // The thread object belongs to a thread that no longer exists here.
++  (void)ListenThread.release();
++  Start(Handler);
++}
++
++void AfterProcMemWrite(int fd, uint64_t Address, uint64_t Length) {
++  pid_t pid = ProcMemPID(fd);
++  if (pid) {
++    Notify(pid, Address, Length);
++  }
++}
++
++void AfterRemoteWrite(pid_t pid, uint64_t Address, uint64_t Length) {
++  Notify(pid, Address, Length);
++}
++} // namespace FEX::HLE::CrossProcessSMC
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/CrossProcessSMC.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/CrossProcessSMC.h
+new file mode 100644
+index 000000000..b8751e3ab
+--- /dev/null
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/CrossProcessSMC.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: MIT
++// Denial patch: code written into a process by another process.
++//
++// A write through /proc/PID/mem or process_vm_writev reaches the target's
++// pages without a fault in the target, so FEX's page tracking there never
++// sees it and the target keeps running its old translation. Wine does this
++// for WriteProcessMemory (wineserver writes /proc/PID/mem). The writing
++// FEX now tells the target's FEX which range changed, over an abstract unix
++// socket the target listens on, and waits until it has dropped that range.
++#pragma once
++
++#include <cstdint>
++#include <sys/types.h>
++
++namespace FEX::HLE {
++class SyscallHandler;
++}
++
++namespace FEX::HLE::CrossProcessSMC {
++// Listen for writes from other processes. Call once the syscall handler and
++// thread manager exist, and AfterForkChild in a fork child.
++void Start(FEX::HLE::SyscallHandler* Handler);
++void AfterForkChild();
++
++// After a successful write of Length bytes at Address through fd: when fd
++// is /proc/PID/mem (or /proc/PID/task/TID/mem), have PID drop that range.
++void AfterProcMemWrite(int fd, uint64_t Address, uint64_t Length);
++// After a successful process_vm_writev to pid.
++void AfterRemoteWrite(pid_t pid, uint64_t Address, uint64_t Length);
++} // namespace FEX::HLE::CrossProcessSMC
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a7a432bbd..c2c68bfc5 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -16,6 +16,7 @@ $end_info$
+ #include "LinuxSyscalls/LinuxAllocator.h"
+ #include "LinuxSyscalls/SignalDelegator.h"
+ #include "LinuxSyscalls/Syscalls.h"
++#include "LinuxSyscalls/CrossProcessSMC.h"
+ #include "LinuxSyscalls/Syscalls/Thread.h"
+ #include "LinuxSyscalls/Utils/Threads.h"
+ #include "LinuxSyscalls/x32/Syscalls.h"
+@@ -980,6 +981,10 @@ void SyscallHandler::UnlockAfterFork(FEXCore::Core::InternalThreadState* LiveThr
+ 
+   // Clear all the other threads that are being tracked
+   TM.UnlockAfterFork(LiveThread, Child);
++
++  if (Child) {
++    FEX::HLE::CrossProcessSMC::AfterForkChild();
++  }
+ }
+ 
+ void SyscallHandler::RegisterTLSState(FEX::HLE::ThreadStateObject* Thread) {
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+index 11ff1635f..8ce63e0ee 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls/Passthrough.cpp
+@@ -9,9 +9,14 @@ $end_info$
+ #include "LinuxSyscalls/Syscalls.h"
+ #include "LinuxSyscalls/x64/Syscalls.h"
+ #include "LinuxSyscalls/x32/Syscalls.h"
++#include "LinuxSyscalls/CrossProcessSMC.h"
+ 
++#include <algorithm>
+ #include <stdint.h>
+ #include <sys/epoll.h>
++#include <sys/syscall.h>
++#include <sys/uio.h>
++#include <unistd.h>
+ 
+ namespace FEX::HLE {
+ #ifdef ARCHITECTURE_arm64
+@@ -413,12 +418,63 @@ static void RegisterCommon(FEX::HLE::SyscallHandler* Handler) {
+ }
+ 
+ namespace x64 {
++  // Denial patch: writes into another process's memory; see CrossProcessSMC.h.
++  static uint64_t PWrite64(FEXCore::Core::CpuStateFrame* Frame, int fd, const void* buf, uint64_t count, int64_t offset) {
++    uint64_t Result = ::syscall(SYS_pwrite64, fd, buf, count, offset);
++    if (Result == -1) {
++      return -errno;
++    }
++    if (Result > 0) {
++      FEX::HLE::CrossProcessSMC::AfterProcMemWrite(fd, offset, Result);
++    }
++    return Result;
++  }
++
++  static uint64_t PWriteV(FEXCore::Core::CpuStateFrame* Frame, int fd, const iovec* iov, uint64_t vlen, uint64_t pos_l, uint64_t pos_h) {
++    uint64_t Result = ::syscall(SYS_pwritev, fd, iov, vlen, pos_l, pos_h);
++    if (Result == -1) {
++      return -errno;
++    }
++    if (Result > 0) {
++      FEX::HLE::CrossProcessSMC::AfterProcMemWrite(fd, pos_l, Result);
++    }
++    return Result;
++  }
++
++  static uint64_t PWriteV2(FEXCore::Core::CpuStateFrame* Frame, int fd, const iovec* iov, uint64_t vlen, uint64_t pos_l, uint64_t pos_h,
++                           uint64_t flags) {
++    uint64_t Result = ::syscall(SYS_pwritev2, fd, iov, vlen, pos_l, pos_h, flags);
++    if (Result == -1) {
++      return -errno;
++    }
++    // Offset -1 writes at the file position, which is unknown here.
++    if (Result > 0 && static_cast<int64_t>(pos_l) >= 0) {
++      FEX::HLE::CrossProcessSMC::AfterProcMemWrite(fd, pos_l, Result);
++    }
++    return Result;
++  }
++
++  static uint64_t ProcessVMWriteV(FEXCore::Core::CpuStateFrame* Frame, pid_t pid, const iovec* local_iov, uint64_t liovcnt,
++                                  const iovec* remote_iov, uint64_t riovcnt, uint64_t flags) {
++    uint64_t Result = ::syscall(SYS_process_vm_writev, pid, local_iov, liovcnt, remote_iov, riovcnt, flags);
++    if (Result == -1) {
++      return -errno;
++    }
++    uint64_t Left = Result;
++    for (uint64_t i = 0; i < riovcnt && Left; ++i) {
++      uint64_t Len = std::min<uint64_t>(Left, remote_iov[i].iov_len);
++      FEX::HLE::CrossProcessSMC::AfterRemoteWrite(pid, reinterpret_cast<uint64_t>(remote_iov[i].iov_base), Len);
++      Left -= Len;
++    }
++    return Result;
++  }
++
+   void RegisterPassthrough(FEX::HLE::SyscallHandler* Handler) {
+     RegisterCommon(Handler);
+     REGISTER_SYSCALL_IMPL_X64(ftruncate, SyscallPassthrough2<SYSCALL_DEF(ftruncate)>);
+     REGISTER_SYSCALL_IMPL_X64(ioctl, SyscallPassthrough3<SYSCALL_DEF(ioctl)>);
+     REGISTER_SYSCALL_IMPL_X64(pread_64, SyscallPassthrough4<SYSCALL_DEF(pread_64)>);
+-    REGISTER_SYSCALL_IMPL_X64(pwrite_64, SyscallPassthrough4<SYSCALL_DEF(pwrite_64)>);
++    REGISTER_SYSCALL_IMPL_X64(pwrite_64, PWrite64);
+     REGISTER_SYSCALL_IMPL_X64(readv, SyscallPassthrough3<SYSCALL_DEF(readv)>);
+     REGISTER_SYSCALL_IMPL_X64(writev, SyscallPassthrough3<SYSCALL_DEF(writev)>);
+     REGISTER_SYSCALL_IMPL_X64(dup, SyscallPassthrough1<SYSCALL_DEF(dup)>);
+@@ -473,15 +529,15 @@ namespace x64 {
+     REGISTER_SYSCALL_IMPL_X64(timerfd_settime, SyscallPassthrough4<SYSCALL_DEF(timerfd_settime)>);
+     REGISTER_SYSCALL_IMPL_X64(timerfd_gettime, SyscallPassthrough2<SYSCALL_DEF(timerfd_gettime)>);
+     REGISTER_SYSCALL_IMPL_X64(preadv, SyscallPassthrough5<SYSCALL_DEF(preadv)>);
+-    REGISTER_SYSCALL_IMPL_X64(pwritev, SyscallPassthrough5<SYSCALL_DEF(pwritev)>);
++    REGISTER_SYSCALL_IMPL_X64(pwritev, PWriteV);
+     REGISTER_SYSCALL_IMPL_X64(rt_tgsigqueueinfo, SyscallPassthrough4<SYSCALL_DEF(rt_tgsigqueueinfo)>);
+     REGISTER_SYSCALL_IMPL_X64(recvmmsg, SyscallPassthrough5<SYSCALL_DEF(recvmmsg)>);
+     REGISTER_SYSCALL_IMPL_X64(clock_adjtime, SyscallPassthrough2<SYSCALL_DEF(clock_adjtime)>);
+     REGISTER_SYSCALL_IMPL_X64(sendmmsg, SyscallPassthrough4<SYSCALL_DEF(sendmmsg)>);
+     REGISTER_SYSCALL_IMPL_X64(process_vm_readv, SyscallPassthrough6<SYSCALL_DEF(process_vm_readv)>);
+-    REGISTER_SYSCALL_IMPL_X64(process_vm_writev, SyscallPassthrough6<SYSCALL_DEF(process_vm_writev)>);
++    REGISTER_SYSCALL_IMPL_X64(process_vm_writev, ProcessVMWriteV);
+     REGISTER_SYSCALL_IMPL_X64(preadv2, SyscallPassthrough6<SYSCALL_DEF(preadv2)>);
+-    REGISTER_SYSCALL_IMPL_X64(pwritev2, SyscallPassthrough6<SYSCALL_DEF(pwritev2)>);
++    REGISTER_SYSCALL_IMPL_X64(pwritev2, PWriteV2);
+     REGISTER_SYSCALL_IMPL_X64(io_pgetevents, SyscallPassthrough6<SYSCALL_DEF(io_pgetevents)>);
+     REGISTER_SYSCALL_IMPL_X64(pidfd_send_signal, SyscallPassthrough4<SYSCALL_DEF(pidfd_send_signal)>);
+     REGISTER_SYSCALL_IMPL_X64(process_madvise, SyscallPassthrough5<SYSCALL_DEF(process_madvise)>);

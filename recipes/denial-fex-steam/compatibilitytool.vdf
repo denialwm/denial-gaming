@@ -1,0 +1,13 @@
+"compatibilitytools"
+{
+  "compat_tools"
+  {
+    "denial-fex-proton"
+    {
+      "install_path" "."
+      "display_name" "Proton (Denial FEX)"
+      "from_oslist" "windows"
+      "to_oslist" "linux"
+    }
+  }
+}
