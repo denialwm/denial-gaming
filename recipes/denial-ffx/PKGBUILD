@@ -66,11 +66,16 @@ EOF
 }
 EOF
 
-  # Wine/Proton builtin DX12 shim DLLs (WINEDLLPATH=/usr/lib/denial-ffx)
+  # Wine/Proton builtin DX12 shim DLLs (WINEDLLPATH=/usr/lib/denial-ffx):
+  # x86_64-windows for Steam x86-64 Proton; aarch64-windows (ARM64EC) for denial-wine.
   install -Dm755 "$_upscaler/dll/build/x86_64/amd_fidelityfx_upscaler_dx12.dll" \
     "$pkgdir/usr/lib/denial-ffx/x86_64-windows/amd_fidelityfx_upscaler_dx12.dll"
   install -Dm755 "$_upscaler/dll/build/x86_64/amd_fidelityfx_framegeneration_dx12.dll" \
     "$pkgdir/usr/lib/denial-ffx/x86_64-windows/amd_fidelityfx_framegeneration_dx12.dll"
+  install -Dm755 "$_upscaler/dll/build/aarch64/amd_fidelityfx_upscaler_dx12.dll" \
+    "$pkgdir/usr/lib/denial-ffx/aarch64-windows/amd_fidelityfx_upscaler_dx12.dll"
+  install -Dm755 "$_upscaler/dll/build/aarch64/amd_fidelityfx_framegeneration_dx12.dll" \
+    "$pkgdir/usr/lib/denial-ffx/aarch64-windows/amd_fidelityfx_framegeneration_dx12.dll"
 
   # Session environment wiring (works both natively and inside Steam pressure-vessel)
   install -Dm644 60-denial-ffx.conf "$pkgdir/usr/lib/environment.d/60-denial-ffx.conf"

@@ -7,6 +7,6 @@ if [ -d /usr/lib/denial-ffx/x86_64-windows ]; then
 	esac
 	case ";${WINEDLLOVERRIDES:-};" in
 		*";amd_fidelityfx_upscaler_dx12="*) ;;
-		*) export WINEDLLOVERRIDES="amd_fidelityfx_upscaler_dx12=b;amd_fidelityfx_framegeneration_dx12=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}" ;;
+		*) export WINEDLLOVERRIDES="amd_fidelityfx_upscaler_dx12=b,n;amd_fidelityfx_framegeneration_dx12=b,n${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}" ;;
 	esac
 fi

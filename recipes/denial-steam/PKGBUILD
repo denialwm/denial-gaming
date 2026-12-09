@@ -12,7 +12,7 @@
 # - ntsync loads at boot: Wine and Proton use /dev/ntsync when it is there.
 pkgname=denial-steam
 pkgver=1
-pkgrel=1
+pkgrel=2
 pkgdesc="Installer and launcher for Valve's ARM64 Steam client"
 url="https://store.steampowered.com/"
 arch=(aarch64)
