@@ -16,6 +16,11 @@
 
 #define FSR4_VK_CREATE_MAGIC   "DFSR4CT1"
 #define FSR4_VK_DISPATCH_MAGIC "DFSR4DSP"
+#define FG_VK_CREATE_MAGIC     "DFG4CT1\0"
+#define FG_VK_DISPATCH_MAGIC   "DFG4DSP\0"
+
+/* Frame Generation flags */
+#define FG_FLAG_RESET          (1u << 0)
 
 /* Flags matching common.glsl */
 #define FSR4_FLAG_DEPTH_INVERTED    (1u << 0)
@@ -67,6 +72,33 @@ enum fsr4_vk_bind_slot {
 	FSR4_BIND_OUTPUT  = 4,
 	FSR4_BIND_TAG_BUF = 5,
 	FSR4_BIND_COUNT   = 6,
+};
+
+/* Frame Generation context creation blob passed as VkShaderModuleCreateInfo.pCode */
+struct fg_vk_create_blob {
+	char     magic[8];        /* "DFG4CT1\0" */
+	uint64_t ctx_token;       /* caller-chosen unique token */
+	uint32_t disp_w;          /* display/backbuffer width */
+	uint32_t disp_h;          /* display/backbuffer height */
+	uint32_t flags;           /* static context flags */
+	uint32_t reserved[3];
+};
+
+/* Frame Generation per-frame dispatch params passed via vkCmdUpdateBuffer(tag_buf) */
+struct fg_vk_dispatch_params {
+	char     magic[8];        /* "DFG4DSP\0" */
+	uint64_t ctx_token;       /* matches fg_vk_create_blob.ctx_token */
+	uint32_t disp_w;
+	uint32_t disp_h;
+	uint32_t rect_x;
+	uint32_t rect_y;
+	uint32_t rect_w;
+	uint32_t rect_h;
+	uint32_t flags;           /* FG_FLAG_* */
+	uint32_t transfer_fn;     /* 0=PQ, 1=linear/scRGB, 2=sRGB */
+	uint32_t in_layout;       /* incoming VkImageLayout of presentColor */
+	uint32_t out_layout;      /* incoming VkImageLayout of outputs[0] */
+	uint32_t reserved[2];
 };
 
 #endif /* FSR4_VK_CTL_H */

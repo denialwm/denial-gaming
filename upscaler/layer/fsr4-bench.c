@@ -17,7 +17,7 @@
 #include <time.h>
 #include <vulkan/vulkan.h>
 
-#include "fsr4-npu-proto.h"
+#include "npud-proto.h"
 #include "fsr4_vk_ctl.h"
 #include "fsr4_cap.h"
 
@@ -209,7 +209,7 @@ int main(int argc, char **argv)
 
 	size_t wsz = 0;
 	void *weights = slurp(wpath, &wsz);
-	if (!weights || wsz != FSR4_NPU_WEIGHTS_SIZE) {
+	if (!weights || wsz != NPUD_FSR4_WEIGHTS_SIZE) {
 		fprintf(stderr, "fsr4-bench: bad weights %s (%zu bytes)\n", wpath, wsz);
 		return 1;
 	}

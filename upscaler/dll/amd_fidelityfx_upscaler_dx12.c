@@ -7,6 +7,7 @@
  * Vulkan layer or NPU daemon is unavailable or DENIAL_FSR4_DISABLE=1.
  */
 #include "ffx_abi.h"
+#include "ffx_orig_loader.h"
 #include "../layer/fsr4_vk_ctl.h"
 
 #include <math.h>
@@ -30,6 +31,8 @@ static CRITICAL_SECTION g_cs;
 static HMODULE g_self_mod = NULL;
 static HMODULE g_orig_mod = NULL;
 static int g_orig_tried = 0;
+static wchar_t g_orig_real_path[MAX_PATH];
+static wchar_t g_orig_tmp_path[MAX_PATH];
 
 static PFN_ffxCreateContext  orig_ffxCreateContext  = NULL;
 static PFN_ffxDestroyContext orig_ffxDestroyContext = NULL;
@@ -112,40 +115,25 @@ static void log_msg(const char *fmt, ...)
 	}
 }
 
-static void get_orig_dll_path(wchar_t *out, DWORD cap)
-{
-	out[0] = 0;
-	if (!g_self_mod)
-		return;
-	DWORD len = GetModuleFileNameW(g_self_mod, out, cap);
-	if (!len || len >= cap - 32) {
-		out[0] = 0;
-		return;
-	}
-	wchar_t *slash = wcsrchr(out, L'\\');
-	if (!slash)
-		slash = wcsrchr(out, L'/');
-	if (slash)
-		wcscpy(slash + 1, L"amd_fidelityfx_upscaler_dx12_orig.dll");
-	else
-		wcscpy(out, L"amd_fidelityfx_upscaler_dx12_orig.dll");
-}
-
 static void ensure_orig_loaded(void)
 {
 	EnterCriticalSection(&g_cs);
 	if (!g_orig_tried) {
 		g_orig_tried = 1;
-		wchar_t path[MAX_PATH];
-		get_orig_dll_path(path, MAX_PATH);
-		if (path[0])
-			g_orig_mod = LoadLibraryW(path);
+		g_orig_mod = ffx_load_orig_dll(
+			g_self_mod,
+			L"amd_fidelityfx_upscaler_dx12.dll",
+			L"amd_fidelityfx_upscaler_dx12_orig.dll",
+			L"up",
+			g_orig_real_path, MAX_PATH,
+			g_orig_tmp_path, MAX_PATH);
 		if (g_orig_mod) {
 			orig_ffxCreateContext  = (PFN_ffxCreateContext)GetProcAddress(g_orig_mod, "ffxCreateContext");
 			orig_ffxDestroyContext = (PFN_ffxDestroyContext)GetProcAddress(g_orig_mod, "ffxDestroyContext");
 			orig_ffxConfigure      = (PFN_ffxConfigure)GetProcAddress(g_orig_mod, "ffxConfigure");
 			orig_ffxQuery          = (PFN_ffxQuery)GetProcAddress(g_orig_mod, "ffxQuery");
 			orig_ffxDispatch       = (PFN_ffxDispatch)GetProcAddress(g_orig_mod, "ffxDispatch");
+			log_msg("loaded orig upscaler DLL (%ls)", g_orig_real_path);
 		}
 	}
 	LeaveCriticalSection(&g_cs);
@@ -153,6 +141,7 @@ static void ensure_orig_loaded(void)
 
 static void ensure_weights_extracted(void)
 {
+	ensure_orig_loaded();
 	EnterCriticalSection(&g_cs);
 	if (g_weights_tried) {
 		LeaveCriticalSection(&g_cs);
@@ -166,8 +155,7 @@ static void ensure_weights_extracted(void)
 		0x07, 0x2c, 0x07, 0x20, 0x95, 0xa8, 0x00, 0x00
 	};
 
-	wchar_t path[MAX_PATH];
-	get_orig_dll_path(path, MAX_PATH);
+	const wchar_t *path = g_orig_real_path;
 	if (path[0]) {
 		HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
 				       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -867,6 +855,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
 		InitializeCriticalSection(&g_cs);
 		log_msg("DllMain PROCESS_ATTACH");
 	} else if (reason == DLL_PROCESS_DETACH) {
+		if (!reserved && g_orig_mod)
+			FreeLibrary(g_orig_mod);
+		if (g_orig_tmp_path[0])
+			DeleteFileW(g_orig_tmp_path);
 		DeleteCriticalSection(&g_cs);
 	}
 	return TRUE;

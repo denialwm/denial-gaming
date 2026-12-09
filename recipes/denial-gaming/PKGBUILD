@@ -7,7 +7,7 @@ pkgdesc="Windows games on aarch64 Linux: FEX, Wine, DXVK and vkd3d-proton"
 url="https://github.com/denialwm/denial-gaming"
 arch=(any)
 license=(MIT)
-depends=(denial-fex denial-fex-wine denial-wine denial-dxvk denial-vkd3d-proton)
+depends=(denial-fex denial-fex-wine denial-wine denial-dxvk denial-vkd3d-proton denial-ffx)
 source=(denial-wine-prefix)
 sha256sums=(SKIP)
 

@@ -1,0 +1,73 @@
+#version 450
+// Downsample prev_tex (I0) and curr_tex (I1) to (fw, fh) and pack [fh, fw, 6]
+// uint8 sRGB into the Hexagon v81 NPU dma-buf input buffer.
+// Each thread processes 2 horizontal pixels -> 12 bytes = 3 aligned uint32 writes.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D prev_tex;
+layout(set = 0, binding = 1) uniform sampler2D curr_tex;
+layout(set = 0, binding = 2, std430) writeonly buffer FgIn { uint data[]; } fg_in;
+
+layout(push_constant) uniform FgPC {
+	uint disp_w, disp_h, fw, fh;
+	uint rect_x, rect_y, rect_w, rect_h;
+	uint flags, transfer_fn;
+};
+
+vec3 to_srgb01(vec3 c) {
+	c = max(c, vec3(0.0));
+	if (transfer_fn == 1u) {
+		// Linear / scRGB HDR -> Reinhard + sRGB gamma for optical flow
+		c = c / (vec3(1.0) + c);
+		return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2));
+	}
+	// sRGB UNORM or PQ already perceptually encoded in [0, 1]
+	return clamp(c, 0.0, 1.0);
+}
+
+uvec3 pack_rgb8(vec3 c) {
+	return uvec3(clamp(round(to_srgb01(c) * 255.0), 0.0, 255.0));
+}
+
+vec3 sample_box4(sampler2D tex, vec2 uv, vec2 qstep) {
+	// 2x2 bilinear taps cover a 4x4 texel footprint (~4.3x downsample -> zero moire aliasing)
+	vec3 c00 = textureLod(tex, uv + vec2(-qstep.x, -qstep.y), 0.0).rgb;
+	vec3 c10 = textureLod(tex, uv + vec2( qstep.x, -qstep.y), 0.0).rgb;
+	vec3 c01 = textureLod(tex, uv + vec2(-qstep.x,  qstep.y), 0.0).rgb;
+	vec3 c11 = textureLod(tex, uv + vec2( qstep.x,  qstep.y), 0.0).rgb;
+	return 0.25 * (c00 + c10 + c01 + c11);
+}
+
+void main() {
+	uint gx = gl_GlobalInvocationID.x;
+	uint y  = gl_GlobalInvocationID.y;
+	uint half_fw = fw >> 1u;
+	if (gx >= half_fw || y >= fh)
+		return;
+
+	float x0 = float(gx * 2u) + 0.5;
+	float x1 = float(gx * 2u + 1u) + 0.5;
+	float yf = float(y) + 0.5;
+	vec2 inv_disp = vec2(1.0 / float(disp_w), 1.0 / float(disp_h));
+	vec2 r_off = vec2(float(rect_x), float(rect_y));
+	vec2 r_sz  = vec2(float(rect_w), float(rect_h));
+	vec2 qstep = 0.25 * (r_sz / vec2(float(fw), float(fh))) * inv_disp;
+
+	vec2 uv0 = (r_off + vec2(x0 / float(fw), yf / float(fh)) * r_sz) * inv_disp;
+	vec2 uv1 = (r_off + vec2(x1 / float(fw), yf / float(fh)) * r_sz) * inv_disp;
+
+	uvec3 a0 = pack_rgb8(sample_box4(prev_tex, uv0, qstep));
+	uvec3 b0 = pack_rgb8(sample_box4(curr_tex, uv0, qstep));
+	uvec3 a1 = pack_rgb8(sample_box4(prev_tex, uv1, qstep));
+	uvec3 b1 = pack_rgb8(sample_box4(curr_tex, uv1, qstep));
+
+	// 12 bytes: [a0.r, a0.g, a0.b, b0.r] | [b0.g, b0.b, a1.r, a1.g] | [a1.b, b1.r, b1.g, b1.b]
+	uint w0 = a0.r | (a0.g << 8u) | (a0.b << 16u) | (b0.r << 24u);
+	uint w1 = b0.g | (b0.b << 8u) | (a1.r << 16u) | (a1.g << 24u);
+	uint w2 = a1.b | (b1.r << 8u) | (b1.g << 16u) | (b1.b << 24u);
+
+	uint base = (y * half_fw + gx) * 3u;
+	fg_in.data[base + 0u] = w0;
+	fg_in.data[base + 1u] = w1;
+	fg_in.data[base + 2u] = w2;
+}

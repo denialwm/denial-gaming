@@ -32,7 +32,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
-#include "fsr4-npu-proto.h"
+#include "npud-proto.h"
 #include "fsr4_vk_ctl.h"
 #include "fsr4_cap.h"
 #include "../shaders/fsr4_shaders_spv.h"
@@ -75,8 +75,8 @@ struct tag_bind {
 struct cb_state {
 	VkCommandBuffer logical;
 	VkCommandPool pool;
-	VkCommandBuffer pre_cbs[FSR4_NPU_MAX_SLOTS - 1]; /* strips 1..n-1 prepass */
-	VkCommandBuffer fin_cbs[FSR4_NPU_MAX_SLOTS - 1]; /* strips 0..n-2 final */
+	VkCommandBuffer pre_cbs[NPUD_MAX_SLOTS - 1]; /* strips 1..n-1 prepass */
+	VkCommandBuffer fin_cbs[NPUD_MAX_SLOTS - 1]; /* strips 0..n-2 final */
 	VkCommandBuffer seg1;     /* final(n-1) + rcas + post-FSR4 game commands */
 	VkCommandBuffer active;   /* logical or seg1 */
 	VkCommandBufferUsageFlags begin_flags;
@@ -90,8 +90,8 @@ struct cb_state {
 
 struct npu_job {
 	uint32_t n_strips;
-	uint64_t v_pre[FSR4_NPU_MAX_SLOTS];
-	uint64_t v_post[FSR4_NPU_MAX_SLOTS];
+	uint64_t v_pre[NPUD_MAX_SLOTS];
+	uint64_t v_post[NPUD_MAX_SLOTS];
 	int dump_idx;
 	struct fsr4_vk_dispatch_params dump_params;
 };
@@ -121,17 +121,17 @@ struct fsr4_ctx {
 	uint32_t tw, th;
 	uint32_t n_strips;
 	uint32_t strip_h;
-	uint32_t strip_y0[FSR4_NPU_MAX_SLOTS];
-	uint32_t valid_y0[FSR4_NPU_MAX_SLOTS];
-	uint32_t valid_y1[FSR4_NPU_MAX_SLOTS];
+	uint32_t strip_y0[NPUD_MAX_SLOTS];
+	uint32_t valid_y0[NPUD_MAX_SLOTS];
+	uint32_t valid_y1[NPUD_MAX_SLOTS];
 	uint32_t static_flags;
 	int npu_fd;
 	int db_fd;
-	struct fsr4_npu_doorbell *db;
+	struct npud_doorbell *db;
 	uint32_t db_seq;
 
-	struct fsr4_buf tensor_buf[FSR4_NPU_MAX_SLOTS];
-	struct fsr4_buf head_buf[FSR4_NPU_MAX_SLOTS];
+	struct fsr4_buf tensor_buf[NPUD_MAX_SLOTS];
+	struct fsr4_buf head_buf[NPUD_MAX_SLOTS];
 	struct fsr4_buf weights_buf;
 	struct fsr4_buf expo_buf;
 	struct fsr4_buf dump_buf;
@@ -147,7 +147,7 @@ struct fsr4_ctx {
 	VkDescriptorSetLayout dsl;
 	VkPipelineLayout pipe_layout;
 	VkDescriptorPool dpool;
-	VkDescriptorSet dsets[DS_RING][FSR4_NPU_MAX_SLOTS];
+	VkDescriptorSet dsets[DS_RING][NPUD_MAX_SLOTS];
 	uint32_t ds_cursor;
 
 	VkPipeline pipe_exposure;
@@ -155,6 +155,13 @@ struct fsr4_ctx {
 	VkPipeline pipe_final;
 	VkPipeline pipe_rcas;
 	VkPipeline pipe_dump_in;
+
+	/* Frame Generation (RIFE v4.22-lite on Hexagon v81 NPU) fields */
+	int is_fg;
+	VkPipeline pipe_fg_down;
+	VkPipeline pipe_fg_warp;
+	struct fsr4_img fg_prev;
+	int fg_prev_valid;
 
 	VkSemaphore sem_pre;   /* GPU signals when prepass(s) completes */
 	VkSemaphore sem_post;  /* NPU signals when NPU(s) completes */
@@ -193,8 +200,8 @@ struct fsr4_ctx {
 	double prof_npu_dsp_ms;
 	double prof_npu_ipc_ms;
 	double prof_wait_ms;
-	double prof_strip_wait[FSR4_NPU_MAX_SLOTS];
-	double prof_strip_dsp[FSR4_NPU_MAX_SLOTS];
+	double prof_strip_wait[NPUD_MAX_SLOTS];
+	double prof_strip_dsp[NPUD_MAX_SLOTS];
 	uint64_t prof_npu_cnt;
 };
 
@@ -402,7 +409,7 @@ static int write_full(int fd, const void *buf, size_t len)
 	return 0;
 }
 
-static int recv_rsp_fds(int fd, struct fsr4_npu_rsp *rsp, int *fds, int max_fds, int *got_fds)
+static int recv_rsp_fds(int fd, struct npud_rsp *rsp, int *fds, int max_fds, int *got_fds)
 {
 	struct iovec iov = {.iov_base = rsp, .iov_len = sizeof(*rsp)};
 	union {
@@ -450,8 +457,8 @@ static int npu_connect(void)
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
 	addr.sun_path[0] = '\0';
-	size_t nlen = strlen(FSR4_NPU_SOCK_NAME);
-	memcpy(addr.sun_path + 1, FSR4_NPU_SOCK_NAME, nlen);
+	size_t nlen = strlen(NPUD_SOCK_NAME);
+	memcpy(addr.sun_path + 1, NPUD_SOCK_NAME, nlen);
 	socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + nlen);
 	if (connect(fd, (struct sockaddr *)&addr, alen) < 0) {
 		int e = -errno;
@@ -884,7 +891,7 @@ static void destroy_img(struct fsr4_dev *d, struct fsr4_img *im)
 static int npu_run_strip(struct fsr4_ctx *ctx, uint32_t slot, double *dsp_ms_out)
 {
 	if (ctx->db) {
-		struct fsr4_npu_doorbell *db = ctx->db;
+		struct npud_doorbell *db = ctx->db;
 		uint32_t seq = ++ctx->db_seq;
 		__atomic_store_n(&db->slot, slot, __ATOMIC_RELAXED);
 		__atomic_store_n(&db->req_seq, seq, __ATOMIC_SEQ_CST);
@@ -905,8 +912,8 @@ static int npu_run_strip(struct fsr4_ctx *ctx, uint32_t slot, double *dsp_ms_out
 		return db->status;
 	}
 	if (ctx->npu_fd >= 0) {
-		struct fsr4_npu_req req = {.op = FSR4_NPU_OP_RUN};
-		struct fsr4_npu_rsp rsp;
+		struct npud_req req = {.op = NPUD_OP_RUN};
+		struct npud_rsp rsp;
 		if (write_full(ctx->npu_fd, &req, sizeof(req)) < 0 ||
 		    recv_rsp_fds(ctx->npu_fd, &rsp, NULL, 0, NULL) < 0 ||
 		    rsp.status != 0)
@@ -1031,8 +1038,9 @@ static void *npu_worker_main(void *arg)
 			double fps = wall_s > 0.001 ? 60.0 / wall_s : 0.0;
 			FILE *lf = fopen("/tmp/denial-fsr4-layer.log", "a");
 			if (lf) {
-				fprintf(lf, "[pid=%d] stats %llu frames: %.1f fps, avg npu=%.2f ms, avg wait=%.2f ms (out=%ux%u tensor=%ux%u strips=%u)\n",
-					(int)getpid(), (unsigned long long)ctx->npu_frames, fps,
+				fprintf(lf, "[pid=%d] %s %llu frames: %.1f fps, avg npu=%.2f ms, avg wait=%.2f ms (out=%ux%u tensor=%ux%u strips=%u)\n",
+					(int)getpid(), ctx->is_fg ? "FG stats" : "stats",
+					(unsigned long long)ctx->npu_frames, fps,
 					ctx->npu_ms_acc / 60.0, ctx->wait_ms_acc / 60.0,
 					ctx->out_w, ctx->out_h, ctx->tw, ctx->th, ctx->n_strips);
 				fclose(lf);
@@ -1101,6 +1109,8 @@ static void fsr4_ctx_destroy(struct fsr4_ctx *ctx)
 	if (ctx->pipe_final)    d->DestroyPipeline(d->dev, ctx->pipe_final, NULL);
 	if (ctx->pipe_rcas)     d->DestroyPipeline(d->dev, ctx->pipe_rcas, NULL);
 	if (ctx->pipe_dump_in)  d->DestroyPipeline(d->dev, ctx->pipe_dump_in, NULL);
+	if (ctx->pipe_fg_down)  d->DestroyPipeline(d->dev, ctx->pipe_fg_down, NULL);
+	if (ctx->pipe_fg_warp)  d->DestroyPipeline(d->dev, ctx->pipe_fg_warp, NULL);
 	if (ctx->dpool)         d->DestroyDescriptorPool(d->dev, ctx->dpool, NULL);
 	if (ctx->pipe_layout)   d->DestroyPipelineLayout(d->dev, ctx->pipe_layout, NULL);
 	if (ctx->dsl)           d->DestroyDescriptorSetLayout(d->dev, ctx->dsl, NULL);
@@ -1113,7 +1123,8 @@ static void fsr4_ctx_destroy(struct fsr4_ctx *ctx)
 	destroy_img(d, &ctx->recurrent);
 	destroy_img(d, &ctx->hr);
 	destroy_img(d, &ctx->dummy_expo);
-	for (uint32_t s = 0; s < FSR4_NPU_MAX_SLOTS; s++) {
+	destroy_img(d, &ctx->fg_prev);
+	for (uint32_t s = 0; s < NPUD_MAX_SLOTS; s++) {
 		destroy_buf(d, &ctx->tensor_buf[s]);
 		destroy_buf(d, &ctx->head_buf[s]);
 	}
@@ -1154,12 +1165,12 @@ static VkResult fsr4_ctx_create(struct fsr4_dev *d, const struct fsr4_vk_create_
 	int npu_fd = npu_connect();
 	if (npu_fd < 0) {
 		fprintf(stderr, "vk-fsr4: @%s unavailable (%s); falling back\n",
-			FSR4_NPU_SOCK_NAME, strerror(-npu_fd));
+			NPUD_SOCK_NAME, strerror(-npu_fd));
 		return VK_ERROR_EXTENSION_NOT_PRESENT;
 	}
 
 	uint8_t prepass_w[1088];
-	if (blob->weights_len == FSR4_NPU_WEIGHTS_SIZE) {
+	if (blob->weights_len == NPUD_FSR4_WEIGHTS_SIZE) {
 		memcpy(prepass_w, blob->weights, 1088);
 	} else if (blob->weights_len == 0) {
 		if (load_local_prepass_weights(prepass_w) < 0) {
@@ -1176,7 +1187,7 @@ static VkResult fsr4_ctx_create(struct fsr4_dev *d, const struct fsr4_vk_create_
 	uint32_t n_strips = 1u;
 	uint32_t strip_h = th;
 	const char *env_strips = getenv("DENIAL_FSR4_STRIPS");
-	if (env_strips && atoi(env_strips) >= 1 && atoi(env_strips) <= (int)FSR4_NPU_MAX_SLOTS) {
+	if (env_strips && atoi(env_strips) >= 1 && atoi(env_strips) <= (int)NPUD_MAX_SLOTS) {
 		n_strips = (uint32_t)atoi(env_strips);
 	} else if ((uint64_t)tw * th > 112000ULL) {
 		uint32_t max_sh = (112000u / tw) & ~15u;
@@ -1184,7 +1195,7 @@ static VkResult fsr4_ctx_create(struct fsr4_dev *d, const struct fsr4_vk_create_
 		uint32_t eff = max_sh > 16u ? (max_sh - 8u) : max_sh;
 		n_strips = (th + eff - 1u) / eff;
 		if (n_strips < 2u) n_strips = 2u;
-		if (n_strips > FSR4_NPU_MAX_SLOTS) n_strips = FSR4_NPU_MAX_SLOTS;
+		if (n_strips > NPUD_MAX_SLOTS) n_strips = NPUD_MAX_SLOTS;
 	}
 	if (n_strips > 1u) {
 		uint32_t tile_h = (th + n_strips - 1u) / n_strips;
@@ -1194,8 +1205,8 @@ static VkResult fsr4_ctx_create(struct fsr4_dev *d, const struct fsr4_vk_create_
 		if (strip_h > th) strip_h = th;
 	}
 
-	struct fsr4_npu_req req = {
-		.op = FSR4_NPU_OP_INIT_STRIP,
+	struct npud_req req = {
+		.op = NPUD_OP_INIT_FSR4_STRIP,
 		.flags = (blob->weights_len & 0x00ffffffu) | (n_strips << 24),
 		.tw = tw,
 		.th = strip_h,
@@ -1205,10 +1216,10 @@ static VkResult fsr4_ctx_create(struct fsr4_dev *d, const struct fsr4_vk_create_
 		close(npu_fd);
 		return VK_ERROR_EXTENSION_NOT_PRESENT;
 	}
-	struct fsr4_npu_rsp rsp;
+	struct npud_rsp rsp;
 	int want_fds = (int)(2u * n_strips + 1u);
-	int fds[FSR4_NPU_MAX_SLOTS * 2 + 1];
-	for (int i = 0; i < (int)(FSR4_NPU_MAX_SLOTS * 2 + 1); i++) fds[i] = -1;
+	int fds[NPUD_MAX_SLOTS * 2 + 1];
+	for (int i = 0; i < (int)(NPUD_MAX_SLOTS * 2 + 1); i++) fds[i] = -1;
 	int nfds = 0;
 	if (recv_rsp_fds(npu_fd, &rsp, fds, want_fds, &nfds) < 0 || rsp.status != 0 || nfds != want_fds) {
 		fprintf(stderr, "vk-fsr4: NPU INIT_STRIP %ux%u x%u failed (status=%d nfds=%d/%d)\n",
@@ -1378,8 +1389,8 @@ static VkResult fsr4_ctx_create(struct fsr4_dev *d, const struct fsr4_vk_create_
 	if ((r = d->CreateDescriptorPool(d->dev, &dpci, NULL, &ctx->dpool)) != VK_SUCCESS)
 		goto fail;
 
-	VkDescriptorSetLayout dsls[DS_RING * FSR4_NPU_MAX_SLOTS];
-	VkDescriptorSet flat_sets[DS_RING * FSR4_NPU_MAX_SLOTS];
+	VkDescriptorSetLayout dsls[DS_RING * NPUD_MAX_SLOTS];
+	VkDescriptorSet flat_sets[DS_RING * NPUD_MAX_SLOTS];
 	for (uint32_t i = 0; i < total_sets; i++)
 		dsls[i] = ctx->dsl;
 	VkDescriptorSetAllocateInfo dsai = {
@@ -1637,13 +1648,13 @@ static void record_fsr4_split(struct fsr4_dev *d, VkCommandBuffer logical_cb,
 	}
 	VkCommandBuffer seg0 = cbs->active;
 	VkCommandBuffer seg1 = cbs->seg1;
-	VkCommandBuffer pre_cbs[FSR4_NPU_MAX_SLOTS - 1];
-	VkCommandBuffer fin_cbs[FSR4_NPU_MAX_SLOTS - 1];
+	VkCommandBuffer pre_cbs[NPUD_MAX_SLOTS - 1];
+	VkCommandBuffer fin_cbs[NPUD_MAX_SLOTS - 1];
 	memcpy(pre_cbs, cbs->pre_cbs, sizeof(pre_cbs));
 	memcpy(fin_cbs, cbs->fin_cbs, sizeof(fin_cbs));
 	VkCommandBufferUsageFlags bflags = cbs->begin_flags;
 	uint32_t ring = ctx->ds_cursor++ % DS_RING;
-	VkDescriptorSet ds_arr[FSR4_NPU_MAX_SLOTS];
+	VkDescriptorSet ds_arr[NPUD_MAX_SLOTS];
 	for (uint32_t s = 0; s < n_strips; s++)
 		ds_arr[s] = ctx->dsets[ring][s];
 	int need_init_internal = !ctx->internal_initialized;
@@ -1680,7 +1691,7 @@ static void record_fsr4_split(struct fsr4_dev *d, VkCommandBuffer logical_cb,
 		(eff_flags & FSR4_FLAG_USE_GAME_EXPOSURE) && views[3] ? work_layouts[3] : VK_IMAGE_LAYOUT_GENERAL,
 	};
 	VkDescriptorImageInfo ii13 = {VK_NULL_HANDLE, views[4], VK_IMAGE_LAYOUT_GENERAL};
-	VkWriteDescriptorSet wr[5 * FSR4_NPU_MAX_SLOTS];
+	VkWriteDescriptorSet wr[5 * NPUD_MAX_SLOTS];
 	for (uint32_t s = 0; s < n_strips; s++) {
 		VkWriteDescriptorSet *w = &wr[s * 5u];
 		w[0] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds_arr[s], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii0, NULL, NULL};
@@ -1853,7 +1864,7 @@ static void record_fsr4_split(struct fsr4_dev *d, VkCommandBuffer logical_cb,
 	}
 
 	/* ---- Record final(strips 0..n-2) + pipelined rcas(strips 0..n-2) in fin_cbs[0..n-2] ---- */
-	uint32_t rcas_y0[FSR4_NPU_MAX_SLOTS], rcas_y1[FSR4_NPU_MAX_SLOTS];
+	uint32_t rcas_y0[NPUD_MAX_SLOTS], rcas_y1[NPUD_MAX_SLOTS];
 	for (uint32_t s = 0u; s < n_strips; s++) {
 		rcas_y0[s] = (s == 0u) ? 0u : rcas_y1[s - 1u];
 		if (s + 1u < n_strips) {
@@ -1947,7 +1958,7 @@ static void record_fsr4_split(struct fsr4_dev *d, VkCommandBuffer logical_cb,
 }
 
 static void enqueue_npu_job(struct fsr4_ctx *ctx, int dump_idx, const struct fsr4_vk_dispatch_params *dp,
-			    uint64_t v_pre_out[FSR4_NPU_MAX_SLOTS], uint64_t v_post_out[FSR4_NPU_MAX_SLOTS])
+			    uint64_t v_pre_out[NPUD_MAX_SLOTS], uint64_t v_post_out[NPUD_MAX_SLOTS])
 {
 	pthread_mutex_lock(&ctx->job_mu);
 	uint32_t ns = ctx->n_strips;
@@ -1974,6 +1985,447 @@ static void enqueue_npu_job(struct fsr4_ctx *ctx, int dump_idx, const struct fsr
 	pthread_mutex_unlock(&ctx->job_mu);
 }
 
+static VkResult fg_ctx_create(struct fsr4_dev *d, const struct fg_vk_create_blob *blob,
+			      VkShaderModule *out_mod)
+{
+	if (!d->has_dmabuf || !d->has_timeline ||
+	    !d->GetMemoryFdPropertiesKHR || !d->WaitSemaphores || !d->SignalSemaphore)
+		return VK_ERROR_EXTENSION_NOT_PRESENT;
+	if (blob->disp_w < 64 || blob->disp_h < 64 || blob->disp_w > 4096 || blob->disp_h > 4096)
+		return VK_ERROR_INITIALIZATION_FAILED;
+
+	uint32_t fw = 384u, fh = 256u;
+	const char *env_res = getenv("DENIAL_FSR4_FG_RES");
+	if (env_res && env_res[0]) {
+		unsigned ew = 0, eh = 0;
+		if (sscanf(env_res, "%ux%u", &ew, &eh) == 2 &&
+		    ew >= 64 && eh >= 64 && ew <= 1024 && eh <= 1024 &&
+		    (ew % 32u) == 0 && (eh % 32u) == 0) {
+			fw = ew;
+			fh = eh;
+		}
+	}
+
+	int npu_fd = npu_connect();
+	if (npu_fd < 0) {
+		fprintf(stderr, "vk-fsr4: FG @%s unavailable (%s); falling back\n",
+			NPUD_SOCK_NAME, strerror(-npu_fd));
+		return VK_ERROR_EXTENSION_NOT_PRESENT;
+	}
+
+	struct npud_req req = {
+		.op = NPUD_OP_INIT_FG,
+		.flags = 0,
+		.tw = fw,
+		.th = fh,
+	};
+	struct npud_rsp rsp;
+	int fds[3] = {-1, -1, -1};
+	int nfds = 0;
+	if (write_full(npu_fd, &req, sizeof(req)) < 0 ||
+	    recv_rsp_fds(npu_fd, &rsp, fds, 3, &nfds) < 0 ||
+	    rsp.status != 0 || nfds != 3) {
+		fprintf(stderr, "vk-fsr4: NPU INIT_FG %ux%u failed (status=%d nfds=%d)\n",
+			fw, fh, rsp.status, nfds);
+		for (int i = 0; i < nfds; i++) if (fds[i] >= 0) close(fds[i]);
+		close(npu_fd);
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	struct fsr4_ctx *ctx = calloc(1, sizeof(*ctx));
+	if (!ctx) {
+		for (int i = 0; i < 3; i++) close(fds[i]);
+		close(npu_fd);
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	}
+	ctx->dev = d;
+	ctx->is_fg = 1;
+	ctx->token = blob->ctx_token;
+	ctx->out_w = blob->disp_w;
+	ctx->out_h = blob->disp_h;
+	ctx->tw = fw;
+	ctx->th = fh;
+	ctx->n_strips = 1;
+	ctx->strip_h = fh;
+	ctx->static_flags = blob->flags;
+	ctx->npu_fd = npu_fd;
+	ctx->db_fd = fds[2];
+	ctx->db = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->db_fd, 0);
+	VkResult r = VK_ERROR_OUT_OF_HOST_MEMORY;
+	if (ctx->db == MAP_FAILED) {
+		ctx->db = NULL;
+		close(fds[0]); close(fds[1]);
+		goto fail;
+	}
+	pthread_mutex_init(&ctx->job_mu, NULL);
+	pthread_cond_init(&ctx->job_cv, NULL);
+	pthread_cond_init(&ctx->dump_cv, NULL);
+
+	r = import_dmabuf(d, fds[0], rsp.tensor_bytes, rsp.alloc_tensor, &ctx->tensor_buf[0]);
+	if (r == VK_SUCCESS)
+		r = import_dmabuf(d, fds[1], rsp.head_bytes, rsp.alloc_head, &ctx->head_buf[0]);
+	close(fds[0]);
+	close(fds[1]);
+	if (r != VK_SUCCESS)
+		goto fail;
+
+	VkSamplerCreateInfo sci = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_LINEAR,
+		.minFilter = VK_FILTER_LINEAR,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+	};
+	if ((r = d->CreateSampler(d->dev, &sci, NULL, &ctx->linear_sampler)) != VK_SUCCESS)
+		goto fail;
+
+	VkDescriptorSetLayoutBinding bnd[5] = {
+		{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+		{1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+		{2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+		{3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+		{4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	VkDescriptorSetLayoutCreateInfo dslci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+		.bindingCount = 5,
+		.pBindings = bnd,
+	};
+	if ((r = d->CreateDescriptorSetLayout(d->dev, &dslci, NULL, &ctx->dsl)) != VK_SUCCESS)
+		goto fail;
+
+	VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 40};
+	VkPipelineLayoutCreateInfo plci = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+		.setLayoutCount = 1,
+		.pSetLayouts = &ctx->dsl,
+		.pushConstantRangeCount = 1,
+		.pPushConstantRanges = &pcr,
+	};
+	if ((r = d->CreatePipelineLayout(d->dev, &plci, NULL, &ctx->pipe_layout)) != VK_SUCCESS)
+		goto fail;
+
+	VkDescriptorPoolSize ps[3] = {
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * DS_RING},
+		{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         2 * DS_RING},
+		{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1 * DS_RING},
+	};
+	VkDescriptorPoolCreateInfo dpci = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+		.maxSets = DS_RING,
+		.poolSizeCount = 3,
+		.pPoolSizes = ps,
+	};
+	if ((r = d->CreateDescriptorPool(d->dev, &dpci, NULL, &ctx->dpool)) != VK_SUCCESS)
+		goto fail;
+
+	VkDescriptorSetLayout dsls[DS_RING];
+	VkDescriptorSet flat_sets[DS_RING];
+	for (uint32_t i = 0; i < DS_RING; i++) dsls[i] = ctx->dsl;
+	VkDescriptorSetAllocateInfo dsai = {
+		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+		.descriptorPool = ctx->dpool,
+		.descriptorSetCount = DS_RING,
+		.pSetLayouts = dsls,
+	};
+	if ((r = d->AllocateDescriptorSets(d->dev, &dsai, flat_sets)) != VK_SUCCESS)
+		goto fail;
+	for (uint32_t ring = 0; ring < DS_RING; ring++) {
+		ctx->dsets[ring][0] = flat_sets[ring];
+		VkDescriptorBufferInfo b2 = {ctx->tensor_buf[0].buf, 0, VK_WHOLE_SIZE};
+		VkDescriptorBufferInfo b3 = {ctx->head_buf[0].buf, 0, VK_WHOLE_SIZE};
+		VkWriteDescriptorSet wr[2] = {
+			{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, flat_sets[ring], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &b2, NULL},
+			{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, flat_sets[ring], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &b3, NULL},
+		};
+		d->UpdateDescriptorSets(d->dev, 2, wr, 0, NULL);
+	}
+
+	if ((r = make_compute_pipe(d, fsr4_spv_fg_down, fsr4_spv_fg_down_size, ctx->pipe_layout, &ctx->pipe_fg_down)) != VK_SUCCESS ||
+	    (r = make_compute_pipe(d, fsr4_spv_fg_warp, fsr4_spv_fg_warp_size, ctx->pipe_layout, &ctx->pipe_fg_warp)) != VK_SUCCESS)
+		goto fail;
+
+	VkSemaphoreTypeCreateInfo stci = {
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+		.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+		.initialValue = 0,
+	};
+	VkSemaphoreCreateInfo smci = {
+		.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+		.pNext = &stci,
+	};
+	if ((r = d->CreateSemaphore(d->dev, &smci, NULL, &ctx->sem_pre)) != VK_SUCCESS ||
+	    (r = d->CreateSemaphore(d->dev, &smci, NULL, &ctx->sem_post)) != VK_SUCCESS)
+		goto fail;
+
+	VkShaderModuleCreateInfo dummy_sci = {
+		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		.codeSize = fsr4_spv_fg_down_size,
+		.pCode = fsr4_spv_fg_down,
+	};
+	if ((r = d->CreateShaderModule(d->dev, &dummy_sci, NULL, &ctx->mod_handle)) != VK_SUCCESS)
+		goto fail;
+
+	if (pthread_create(&ctx->worker, NULL, npu_worker_main, ctx) != 0) {
+		r = VK_ERROR_OUT_OF_HOST_MEMORY;
+		d->DestroyShaderModule(d->dev, ctx->mod_handle, NULL);
+		goto fail;
+	}
+	ctx->worker_started = 1;
+
+	pthread_mutex_lock(&d->mu);
+	int slot = -1;
+	for (int i = 0; i < MAX_CTXS; i++) {
+		if (!d->ctxs[i]) {
+			d->ctxs[i] = ctx;
+			slot = i;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&d->mu);
+	if (slot < 0) {
+		r = VK_ERROR_TOO_MANY_OBJECTS;
+		d->DestroyShaderModule(d->dev, ctx->mod_handle, NULL);
+		goto fail;
+	}
+
+	*out_mod = ctx->mod_handle;
+	fprintf(stderr, "vk-fsr4: created FG context %ux%u (flow %ux%u, npu init %.1f ms)\n",
+		ctx->out_w, ctx->out_h, ctx->tw, ctx->th, rsp.time_ns / 1e6);
+	{
+		FILE *lf = fopen("/tmp/denial-fsr4-layer.log", "a");
+		if (lf) {
+			fprintf(lf, "[pid=%d] created FG context %ux%u (flow %ux%u, npu init %.1f ms)\n",
+				getpid(), ctx->out_w, ctx->out_h, ctx->tw, ctx->th, rsp.time_ns / 1e6);
+			fclose(lf);
+		}
+	}
+	return VK_SUCCESS;
+
+fail:
+	fsr4_ctx_destroy(ctx);
+	return r;
+}
+
+static void record_fg_split(struct fsr4_dev *d, VkCommandBuffer logical_cb,
+			    VkBuffer tag_buf, const struct fg_vk_dispatch_params *p)
+{
+	pthread_mutex_lock(&d->mu);
+	struct fsr4_ctx *ctx = NULL;
+	for (int i = 0; i < MAX_CTXS; i++) {
+		if (d->ctxs[i] && d->ctxs[i]->is_fg && d->ctxs[i]->token == p->ctx_token) {
+			ctx = d->ctxs[i];
+			break;
+		}
+	}
+	VkImageView v_in = VK_NULL_HANDLE, v_out = VK_NULL_HANDLE;
+	for (int i = 0; i < MAX_TAG_BINDS; i++) {
+		if (d->tag_binds[i].used && d->tag_binds[i].tag_buf == tag_buf) {
+			v_in  = d->tag_binds[i].views[FSR4_BIND_COLOR];
+			v_out = d->tag_binds[i].views[FSR4_BIND_OUTPUT];
+			break;
+		}
+	}
+	struct view_info vi_in = {0}, vi_out = {0};
+	if (v_in) {
+		struct view_info *vi = view_table_get(d, v_in);
+		if (vi) vi_in = *vi;
+	}
+	if (v_out) {
+		struct view_info *vi = view_table_get(d, v_out);
+		if (vi) vi_out = *vi;
+	}
+	struct cb_state *cbs = cb_table_get_or_add(d, logical_cb, 0);
+	if (!ctx || !v_in || !v_out || !vi_in.used || !vi_out.used || !cbs || cbs->has_split) {
+		fprintf(stderr, "vk-fsr4: FG dispatch skipped (ctx=%p in=%d out=%d cbs=%p)\n",
+			(void *)ctx, vi_in.used, vi_out.used, (void *)cbs);
+		pthread_mutex_unlock(&d->mu);
+		return;
+	}
+
+	/* Lazily create fg_prev matching presentColor's exact VkFormat */
+	if (!ctx->fg_prev.img || ctx->fg_prev.format != vi_in.format) {
+		destroy_img(d, &ctx->fg_prev);
+		ctx->fg_prev_valid = 0;
+		if (make_internal_img(d, ctx->out_w, ctx->out_h, vi_in.format,
+				      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+				      &ctx->fg_prev) != VK_SUCCESS) {
+			fprintf(stderr, "vk-fsr4: failed to create fg_prev (fmt=%d)\n", vi_in.format);
+			pthread_mutex_unlock(&d->mu);
+			return;
+		}
+	}
+
+	int do_reset = ((p->flags & FG_FLAG_RESET) != 0) || !ctx->fg_prev_valid;
+	int first_prev_init = !ctx->fg_prev_valid;
+	ctx->fg_prev_valid = 1;
+
+	uint32_t disp_w = p->disp_w ? p->disp_w : ctx->out_w;
+	uint32_t disp_h = p->disp_h ? p->disp_h : ctx->out_h;
+	if (disp_w > ctx->out_w) disp_w = ctx->out_w;
+	if (disp_h > ctx->out_h) disp_h = ctx->out_h;
+	uint32_t rx = p->rect_x, ry = p->rect_y;
+	uint32_t rw = p->rect_w ? p->rect_w : disp_w;
+	uint32_t rh = p->rect_h ? p->rect_h : disp_h;
+	if (rx >= disp_w) rx = 0;
+	if (ry >= disp_h) ry = 0;
+	if (rx + rw > disp_w) rw = disp_w - rx;
+	if (ry + rh > disp_h) rh = disp_h - ry;
+
+	uint32_t ring = ctx->ds_cursor++ % DS_RING;
+	VkDescriptorSet ds = ctx->dsets[ring][0];
+	VkCommandBuffer seg0 = cbs->active;
+	VkCommandBuffer seg1 = VK_NULL_HANDLE;
+	VkCommandBufferUsageFlags bflags = cbs->begin_flags;
+
+	if (!do_reset) {
+		if (cbs->seg1 == VK_NULL_HANDLE) {
+			VkCommandBufferAllocateInfo cai = {
+				.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+				.commandPool = cbs->pool,
+				.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+				.commandBufferCount = 1,
+			};
+			if (d->AllocateCommandBuffers(d->dev, &cai, &cbs->seg1) != VK_SUCCESS) {
+				pthread_mutex_unlock(&d->mu);
+				return;
+			}
+		}
+		seg1 = cbs->seg1;
+	}
+	uint64_t fnum = ++ctx->dispatch_count;
+	pthread_mutex_unlock(&d->mu);
+
+	if (fnum == 1) {
+		FILE *lf = fopen("/tmp/denial-fsr4-layer.log", "a");
+		if (lf) {
+			fprintf(lf, "[pid=%d] first FG dispatch: disp=%ux%u rect=%u,%u+%ux%u flow=%ux%u fmt=%d tf=%u\n",
+				getpid(), disp_w, disp_h, rx, ry, rw, rh, ctx->tw, ctx->th,
+				(int)vi_in.format, p->transfer_fn);
+			fclose(lf);
+		}
+	}
+
+	VkImageLayout in_lay  = (VkImageLayout)p->in_layout;
+	VkImageLayout out_lay = (VkImageLayout)p->out_layout;
+	VkImageSubresourceRange color_sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+	VkDescriptorImageInfo ii0 = {ctx->linear_sampler, ctx->fg_prev.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+	VkDescriptorImageInfo ii1 = {ctx->linear_sampler, v_in, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+	VkDescriptorImageInfo ii4 = {VK_NULL_HANDLE, v_out, VK_IMAGE_LAYOUT_GENERAL};
+	VkWriteDescriptorSet wr[3] = {
+		{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii0, NULL, NULL},
+		{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii1, NULL, NULL},
+		{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii4, NULL, NULL},
+	};
+	d->UpdateDescriptorSets(d->dev, 3, wr, 0, NULL);
+
+	uint32_t pc[10] = {
+		disp_w, disp_h, ctx->tw, ctx->th,
+		rx, ry, rw, rh,
+		do_reset ? FG_FLAG_RESET : 0u, p->transfer_fn,
+	};
+
+	VkImageCopy cpy = {
+		.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+		.extent = {disp_w, disp_h, 1},
+	};
+
+	if (do_reset) {
+		/* First frame or scene cut: copy curr -> outputs[0] and curr -> fg_prev without NPU wait */
+		if (in_lay != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+			emit_img_transition(d, seg0, vi_in.image, vi_in.format, vi_in.range, in_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		if (out_lay != VK_IMAGE_LAYOUT_GENERAL)
+			emit_img_transition(d, seg0, vi_out.image, vi_out.format, vi_out.range, out_lay, VK_IMAGE_LAYOUT_GENERAL);
+		d->cmd_next.vkCmdBindDescriptorSets(seg0, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_layout, 0, 1, &ds, 0, NULL);
+		d->cmd_next.vkCmdPushConstants(seg0, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 40, pc);
+		d->cmd_next.vkCmdBindPipeline(seg0, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_fg_warp);
+		d->cmd_next.vkCmdDispatch(seg0, (disp_w + 15u) / 16u, (disp_h + 7u) / 8u, 1);
+
+		emit_img_transition(d, seg0, vi_in.image, vi_in.format, vi_in.range,
+				    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		emit_img_transition(d, seg0, ctx->fg_prev.img, ctx->fg_prev.format, color_sr,
+				    first_prev_init ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		d->cmd_next.vkCmdCopyImage(seg0, vi_in.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+					   ctx->fg_prev.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy);
+		emit_img_transition(d, seg0, ctx->fg_prev.img, ctx->fg_prev.format, color_sr,
+				    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		if (in_lay != VK_IMAGE_LAYOUT_UNDEFINED)
+			emit_img_transition(d, seg0, vi_in.image, vi_in.format, vi_in.range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, in_lay);
+		if (out_lay != VK_IMAGE_LAYOUT_GENERAL && out_lay != VK_IMAGE_LAYOUT_UNDEFINED)
+			emit_img_transition(d, seg0, vi_out.image, vi_out.format, vi_out.range, VK_IMAGE_LAYOUT_GENERAL, out_lay);
+		emit_full_barrier(d, seg0);
+		return;
+	}
+
+	/* ---- seg0: downsample (fg_prev, presentColor) -> NPU dma-buf ---- */
+	if (in_lay != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		emit_img_transition(d, seg0, vi_in.image, vi_in.format, vi_in.range, in_lay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	d->cmd_next.vkCmdBindDescriptorSets(seg0, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_layout, 0, 1, &ds, 0, NULL);
+	d->cmd_next.vkCmdPushConstants(seg0, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 40, pc);
+	d->cmd_next.vkCmdBindPipeline(seg0, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_fg_down);
+	d->cmd_next.vkCmdDispatch(seg0, (ctx->tw / 2u + 7u) / 8u, (ctx->th + 7u) / 8u, 1);
+
+	VkMemoryBarrier flush_mb = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
+	};
+	d->cmd_next.vkCmdPipelineBarrier(seg0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					 VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+					 1, &flush_mb, 0, NULL, 0, NULL);
+	d->EndCommandBuffer(seg0);
+
+	/* ---- seg1: after NPU RIFE v4.22-lite -> warp + save presentColor into fg_prev ---- */
+	VkCommandBufferBeginInfo bi = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+		.flags = bflags,
+	};
+	d->BeginCommandBuffer(seg1, &bi);
+	VkMemoryBarrier inv_mb = {
+		.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+	};
+	d->cmd_next.vkCmdPipelineBarrier(seg1, VK_PIPELINE_STAGE_HOST_BIT,
+					 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+					 1, &inv_mb, 0, NULL, 0, NULL);
+	if (out_lay != VK_IMAGE_LAYOUT_GENERAL)
+		emit_img_transition(d, seg1, vi_out.image, vi_out.format, vi_out.range, out_lay, VK_IMAGE_LAYOUT_GENERAL);
+
+	d->cmd_next.vkCmdBindDescriptorSets(seg1, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_layout, 0, 1, &ds, 0, NULL);
+	d->cmd_next.vkCmdPushConstants(seg1, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 40, pc);
+	d->cmd_next.vkCmdBindPipeline(seg1, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_fg_warp);
+	d->cmd_next.vkCmdDispatch(seg1, (disp_w + 15u) / 16u, (disp_h + 7u) / 8u, 1);
+
+	/* Save curr -> fg_prev for next frame */
+	emit_img_transition(d, seg1, vi_in.image, vi_in.format, vi_in.range,
+			    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	emit_img_transition(d, seg1, ctx->fg_prev.img, ctx->fg_prev.format, color_sr,
+			    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	d->cmd_next.vkCmdCopyImage(seg1, vi_in.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				   ctx->fg_prev.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cpy);
+	emit_img_transition(d, seg1, ctx->fg_prev.img, ctx->fg_prev.format, color_sr,
+			    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	if (in_lay != VK_IMAGE_LAYOUT_UNDEFINED)
+		emit_img_transition(d, seg1, vi_in.image, vi_in.format, vi_in.range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, in_lay);
+	if (out_lay != VK_IMAGE_LAYOUT_GENERAL && out_lay != VK_IMAGE_LAYOUT_UNDEFINED)
+		emit_img_transition(d, seg1, vi_out.image, vi_out.format, vi_out.range, VK_IMAGE_LAYOUT_GENERAL, out_lay);
+	emit_full_barrier(d, seg1);
+
+	pthread_mutex_lock(&d->mu);
+	cbs->active = seg1;
+	cbs->has_split = 1;
+	cbs->split_strips = 1;
+	cbs->split_ctx = ctx;
+	cbs->dump_idx = -1;
+	split_map_add(d, logical_cb, seg1);
+	pthread_mutex_unlock(&d->mu);
+}
+
 /* ---- Hooked Vulkan Device Functions ---- */
 
 static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateShaderModule(
@@ -1985,6 +2437,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateShaderModule(
 	    pCreateInfo->codeSize >= offsetof(struct fsr4_vk_create_blob, weights) &&
 	    memcmp(pCreateInfo->pCode, FSR4_VK_CREATE_MAGIC, 8) == 0) {
 		return fsr4_ctx_create(d, (const struct fsr4_vk_create_blob *)pCreateInfo->pCode, pShaderModule);
+	}
+	if (pCreateInfo && pCreateInfo->pCode &&
+	    pCreateInfo->codeSize == sizeof(struct fg_vk_create_blob) &&
+	    memcmp(pCreateInfo->pCode, FG_VK_CREATE_MAGIC, 8) == 0) {
+		return fg_ctx_create(d, (const struct fg_vk_create_blob *)pCreateInfo->pCode, pShaderModule);
 	}
 	return d->CreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
 }
@@ -2118,11 +2575,11 @@ static VKAPI_ATTR void VKAPI_CALL hook_vkFreeCommandBuffers(
 		split_map_remove(d, pCommandBuffers[i]);
 		struct cb_state *cbs = cb_table_get_or_add(d, pCommandBuffers[i], 0);
 		if (cbs) {
-			VkCommandBuffer to_free[1 + 2 * (FSR4_NPU_MAX_SLOTS - 1)];
+			VkCommandBuffer to_free[1 + 2 * (NPUD_MAX_SLOTS - 1)];
 			uint32_t nf = 0;
 			if (cbs->seg1 != VK_NULL_HANDLE)
 				to_free[nf++] = cbs->seg1;
-			for (uint32_t k = 0; k < FSR4_NPU_MAX_SLOTS - 1; k++) {
+			for (uint32_t k = 0; k < NPUD_MAX_SLOTS - 1; k++) {
 				if (cbs->pre_cbs[k] != VK_NULL_HANDLE) to_free[nf++] = cbs->pre_cbs[k];
 				if (cbs->fin_cbs[k] != VK_NULL_HANDLE) to_free[nf++] = cbs->fin_cbs[k];
 			}
@@ -2202,14 +2659,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandBuffer(
 	VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags)
 {
 	struct fsr4_dev *d = fsr4_dev_from_handle(commandBuffer);
-	VkCommandBuffer aux[1 + 2 * (FSR4_NPU_MAX_SLOTS - 1)];
+	VkCommandBuffer aux[1 + 2 * (NPUD_MAX_SLOTS - 1)];
 	uint32_t na = 0;
 	pthread_mutex_lock(&d->mu);
 	split_map_remove(d, commandBuffer);
 	struct cb_state *cbs = cb_table_get_or_add(d, commandBuffer, 0);
 	if (cbs) {
 		if (cbs->seg1 != VK_NULL_HANDLE) aux[na++] = cbs->seg1;
-		for (uint32_t k = 0; k < FSR4_NPU_MAX_SLOTS - 1; k++) {
+		for (uint32_t k = 0; k < NPUD_MAX_SLOTS - 1; k++) {
 			if (cbs->pre_cbs[k] != VK_NULL_HANDLE) aux[na++] = cbs->pre_cbs[k];
 			if (cbs->fin_cbs[k] != VK_NULL_HANDLE) aux[na++] = cbs->fin_cbs[k];
 		}
@@ -2232,6 +2689,11 @@ static VKAPI_ATTR void VKAPI_CALL hook_vkCmdUpdateBuffer(
 	if (dstOffset == 0 && dataSize == sizeof(struct fsr4_vk_dispatch_params) && pData &&
 	    memcmp(pData, FSR4_VK_DISPATCH_MAGIC, 8) == 0) {
 		record_fsr4_split(d, commandBuffer, dstBuffer, (const struct fsr4_vk_dispatch_params *)pData);
+		return;
+	}
+	if (dstOffset == 0 && dataSize == sizeof(struct fg_vk_dispatch_params) && pData &&
+	    memcmp(pData, FG_VK_DISPATCH_MAGIC, 8) == 0) {
+		record_fg_split(d, commandBuffer, dstBuffer, (const struct fg_vk_dispatch_params *)pData);
 		return;
 	}
 	VkCommandBuffer real_cb = fsr4_active_cb(d, commandBuffer);
@@ -2293,7 +2755,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
 
 		/* Pipelined strip split: seg0(pre0) -> pre1..n-1 -> fin0..n-2 -> seg1(fin_last+rcas) */
 		const VkTimelineSemaphoreSubmitInfo *orig_tl = find_timeline_info(si->pNext);
-		uint64_t v_pre[FSR4_NPU_MAX_SLOTS], v_post[FSR4_NPU_MAX_SLOTS];
+		uint64_t v_pre[NPUD_MAX_SLOTS], v_post[NPUD_MAX_SLOTS];
 		uint32_t ns = sp.split_strips ? sp.split_strips : 1u;
 		enqueue_npu_job(sp.split_ctx, sp.dump_idx, &sp.dump_params, v_pre, v_post);
 
@@ -2439,16 +2901,16 @@ static VkResult submit2_common(struct fsr4_dev *d, PFN_vkQueueSubmit2 next_fn,
 			continue;
 		}
 
-		uint64_t v_pre[FSR4_NPU_MAX_SLOTS], v_post[FSR4_NPU_MAX_SLOTS];
+		uint64_t v_pre[NPUD_MAX_SLOTS], v_post[NPUD_MAX_SLOTS];
 		uint32_t ns = sp.split_strips ? sp.split_strips : 1u;
 		enqueue_npu_job(sp.split_ctx, sp.dump_idx, &sp.dump_params, v_pre, v_post);
 
 		/* Build all pipelined submits in one single vkQueueSubmit2 batch array! */
-		VkSubmitInfo2 batches[2 * FSR4_NPU_MAX_SLOTS];
-		VkSemaphoreSubmitInfo sigs[FSR4_NPU_MAX_SLOTS];
-		VkSemaphoreSubmitInfo waits[FSR4_NPU_MAX_SLOTS];
-		VkCommandBufferSubmitInfo pre_cbsi[FSR4_NPU_MAX_SLOTS - 1];
-		VkCommandBufferSubmitInfo fin_cbsi[FSR4_NPU_MAX_SLOTS - 1];
+		VkSubmitInfo2 batches[2 * NPUD_MAX_SLOTS];
+		VkSemaphoreSubmitInfo sigs[NPUD_MAX_SLOTS];
+		VkSemaphoreSubmitInfo waits[NPUD_MAX_SLOTS];
+		VkCommandBufferSubmitInfo pre_cbsi[NPUD_MAX_SLOTS - 1];
+		VkCommandBufferSubmitInfo fin_cbsi[NPUD_MAX_SLOTS - 1];
 		uint32_t nb = 0;
 
 		sigs[0] = (VkSemaphoreSubmitInfo){

@@ -1,0 +1,117 @@
+#version 450
+// Full-resolution bidirectional warp + sigmoid mask fusion from Hexagon v81
+// RIFE v4.22-lite output ([fh, fw, 5] UFIXED_POINT_16, offset=-32768, scale=1/512).
+// Handles reset/first-frame passthrough cleanly with zero ghosting.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D prev_tex;
+layout(set = 0, binding = 1) uniform sampler2D curr_tex;
+layout(set = 0, binding = 3, std430) readonly buffer FgOut { uint data[]; } fg_out;
+layout(set = 0, binding = 4) uniform writeonly image2D out_img;
+
+layout(push_constant) uniform FgPC {
+	uint disp_w, disp_h, fw, fh;
+	uint rect_x, rect_y, rect_w, rect_h;
+	uint flags, transfer_fn;
+};
+
+const uint FG_FLAG_RESET = 1u << 0;
+
+shared vec4  sh_fl[18 * 10];
+shared float sh_ml[18 * 10];
+
+float read_f16q(uint elem_idx) {
+	uint w = fg_out.data[elem_idx >> 1u];
+	uint u = bitfieldExtract(w, int((elem_idx & 1u) * 16u), 16);
+	return (float(u) - 32768.0) * (1.0 / 512.0);
+}
+
+void fetch_flow_mask(int x, int y, out vec4 fl, out float ml) {
+	uint cx = uint(clamp(x, 0, int(fw) - 1));
+	uint cy = uint(clamp(y, 0, int(fh) - 1));
+	uint base = (cy * fw + cx) * 5u;
+	fl = vec4(read_f16q(base + 0u), read_f16q(base + 1u),
+	          read_f16q(base + 2u), read_f16q(base + 3u));
+	ml = read_f16q(base + 4u);
+}
+
+void main() {
+	uint px = gl_GlobalInvocationID.x;
+	uint py = gl_GlobalInvocationID.y;
+	uint tid = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+	if ((flags & FG_FLAG_RESET) != 0u) {
+		if (px < disp_w && py < disp_h)
+			imageStore(out_img, ivec2(px, py), texelFetch(curr_tex, ivec2(px, py), 0));
+		return;
+	}
+
+	// Cooperatively cache the small flow-grid patch covered by this 16x8 workgroup
+	// into on-chip shared memory (cuts uncached dma-buf SSBO reads by ~100x!).
+	vec2 inv_rect = vec2(1.0 / float(rect_w), 1.0 / float(rect_h));
+	vec2 fsz = vec2(float(fw), float(fh));
+	int gx0 = int(gl_WorkGroupID.x * 16u);
+	int gy0 = int(gl_WorkGroupID.y * 8u);
+	vec2 fc_min = ((vec2(float(gx0 - int(rect_x)) + 0.5, float(gy0 - int(rect_y)) + 0.5)) * inv_rect) * fsz - 0.5;
+	vec2 fc_max = ((vec2(float(gx0 + 15 - int(rect_x)) + 0.5, float(gy0 + 7 - int(rect_y)) + 0.5)) * inv_rect) * fsz - 0.5;
+	int base_x = int(floor(fc_min.x));
+	int base_y = int(floor(fc_min.y));
+	int tile_w = clamp(int(floor(fc_max.x)) + 1 - base_x + 1, 2, 18);
+	int tile_h = clamp(int(floor(fc_max.y)) + 1 - base_y + 1, 2, 10);
+	uint total = uint(tile_w * tile_h);
+
+	for (uint idx = tid; idx < total; idx += 128u) {
+		int lx = int(idx % uint(tile_w));
+		int ly = int(idx / uint(tile_w));
+		vec4 fl_t;
+		float ml_t;
+		fetch_flow_mask(base_x + lx, base_y + ly, fl_t, ml_t);
+		sh_fl[idx] = fl_t;
+		sh_ml[idx] = ml_t;
+	}
+	barrier();
+
+	if (px >= disp_w || py >= disp_h)
+		return;
+
+	ivec2 ip = ivec2(px, py);
+	bool in_rect = (px >= rect_x && px < rect_x + rect_w &&
+	                py >= rect_y && py < rect_y + rect_h);
+	if (!in_rect) {
+		imageStore(out_img, ip, texelFetch(curr_tex, ip, 0));
+		return;
+	}
+
+	// Normalized position within generationRect -> flow grid coordinates
+	vec2 rel = vec2(float(px - rect_x) + 0.5, float(py - rect_y) + 0.5) * inv_rect;
+	vec2 fc = rel * fsz - 0.5;
+	ivec2 f0 = ivec2(floor(fc));
+	vec2 fr = fc - vec2(f0);
+
+	int lx0 = clamp(f0.x - base_x, 0, tile_w - 2);
+	int ly0 = clamp(f0.y - base_y, 0, tile_h - 2);
+	uint i00 = uint(ly0 * tile_w + lx0);
+	uint i10 = i00 + 1u;
+	uint i01 = i00 + uint(tile_w);
+	uint i11 = i01 + 1u;
+
+	vec4 fl = mix(mix(sh_fl[i00], sh_fl[i10], fr.x), mix(sh_fl[i01], sh_fl[i11], fr.x), fr.y);
+	float ml = mix(mix(sh_ml[i00], sh_ml[i10], fr.x), mix(sh_ml[i01], sh_ml[i11], fr.x), fr.y);
+	float mask = 1.0 / (1.0 + exp(-clamp(ml, -16.0, 16.0)));
+
+	// Convert flow (in flow-grid pixels) to normalized UV offsets within generationRect
+	vec2 inv_disp = vec2(1.0 / float(disp_w), 1.0 / float(disp_h));
+	vec2 r_off = vec2(float(rect_x), float(rect_y));
+	vec2 r_sz  = vec2(float(rect_w), float(rect_h));
+	vec2 uv_min = (r_off + 0.5) * inv_disp;
+	vec2 uv_max = (r_off + r_sz - 0.5) * inv_disp;
+
+	vec2 flow_to_uv = (r_sz / vec2(float(fw), float(fh))) * inv_disp;
+	vec2 uv = (vec2(float(px) + 0.5, float(py) + 0.5)) * inv_disp;
+	vec2 uv0 = clamp(uv + fl.xy * flow_to_uv, uv_min, uv_max);
+	vec2 uv1 = clamp(uv + fl.zw * flow_to_uv, uv_min, uv_max);
+
+	vec4 c0 = textureLod(prev_tex, uv0, 0.0);
+	vec4 c1 = textureLod(curr_tex, uv1, 0.0);
+	imageStore(out_img, ip, mix(c1, c0, mask));
+}

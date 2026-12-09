@@ -18,7 +18,7 @@
 #include <time.h>
 #include <vulkan/vulkan.h>
 
-#include "fsr4-npu-proto.h"
+#include "npud-proto.h"
 #include "fsr4_vk_ctl.h"
 
 #define W 1920

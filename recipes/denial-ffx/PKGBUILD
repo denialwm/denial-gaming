@@ -1,0 +1,78 @@
+# Denial FidelityFX NPU bridge: Vulkan implicit layers (aarch64 + x86_64) and
+# Wine/Proton builtin DX12 shims for FSR 4.1.1 INT8 upscaling and RIFE v4.22-lite
+# frame generation. Delegates to Phonewave's npud when running, and falls back
+# transparently to the game's original DLLs otherwise. Build: tools/pack denial-ffx
+pkgname=denial-ffx
+pkgver=0.1
+pkgrel=1
+pkgdesc="FidelityFX NPU upscaling and frame generation bridge for Wine and Proton"
+url="https://github.com/denialwm/denial-gaming"
+arch=(aarch64)
+license=(GPL-3.0-or-later)
+depends=(glibc vulkan-icd-loader)
+optdepends=('npud: Hexagon NPU inference daemon for Qualcomm Snapdragon SoCs')
+makedepends=(clang lld glslang python vulkan-headers)
+options=(!strip !debug !lto)
+source=(60-denial-ffx.conf denial-ffx.sh)
+sha256sums=(SKIP SKIP)
+. "$startdir/../../cross.sh"
+
+_upscaler="$startdir/../../upscaler"
+
+build() {
+  make -C "$_upscaler/shaders"
+  make -C "$_upscaler/layer" SYSROOT="$sysroot" layers
+  make -C "$_upscaler/dll" LLVM_MINGW="$llvm_mingw"
+}
+
+package() {
+  # Vulkan implicit layers (aarch64 + x86_64)
+  install -Dm755 "$_upscaler/layer/build/aarch64/libVkLayer_denial_ffx.so" \
+    "$pkgdir/usr/lib/libVkLayer_denial_ffx.so"
+  install -Dm755 "$_upscaler/layer/build/x86_64/libVkLayer_denial_ffx.so" \
+    "$pkgdir/usr/lib/denial-ffx/x86_64/libVkLayer_denial_ffx.so"
+
+  install -d "$pkgdir/usr/share/vulkan/implicit_layer.d"
+  cat > "$pkgdir/usr/share/vulkan/implicit_layer.d/VkLayer_denial_ffx_aarch64.json" <<'EOF'
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_DENIAL_ffx_aarch64",
+    "type": "GLOBAL",
+    "library_path": "/usr/lib/libVkLayer_denial_ffx.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Denial FidelityFX NPU bridge layer (aarch64)",
+    "disable_environment": {
+      "DISABLE_DENIAL_FFX": "1"
+    }
+  }
+}
+EOF
+  cat > "$pkgdir/usr/share/vulkan/implicit_layer.d/VkLayer_denial_ffx_x86_64.json" <<'EOF'
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_DENIAL_ffx_x86_64",
+    "type": "GLOBAL",
+    "library_path": "/usr/lib/denial-ffx/x86_64/libVkLayer_denial_ffx.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Denial FidelityFX NPU bridge layer (x86_64)",
+    "disable_environment": {
+      "DISABLE_DENIAL_FFX": "1"
+    }
+  }
+}
+EOF
+
+  # Wine/Proton builtin DX12 shim DLLs (WINEDLLPATH=/usr/lib/denial-ffx)
+  install -Dm755 "$_upscaler/dll/build/x86_64/amd_fidelityfx_upscaler_dx12.dll" \
+    "$pkgdir/usr/lib/denial-ffx/x86_64-windows/amd_fidelityfx_upscaler_dx12.dll"
+  install -Dm755 "$_upscaler/dll/build/x86_64/amd_fidelityfx_framegeneration_dx12.dll" \
+    "$pkgdir/usr/lib/denial-ffx/x86_64-windows/amd_fidelityfx_framegeneration_dx12.dll"
+
+  # Session environment wiring (works both natively and inside Steam pressure-vessel)
+  install -Dm644 60-denial-ffx.conf "$pkgdir/usr/lib/environment.d/60-denial-ffx.conf"
+  install -Dm644 denial-ffx.sh "$pkgdir/etc/profile.d/denial-ffx.sh"
+}

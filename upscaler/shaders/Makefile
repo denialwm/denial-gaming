@@ -1,7 +1,7 @@
 GLSLC ?= glslc
 GLSLC_FLAGS ?= --target-env=vulkan1.2 -O
 
-NAMES := exposure prepass final rcas dump_in
+NAMES := exposure prepass final rcas dump_in fg_down fg_warp
 SPVS := $(addsuffix .spv,$(NAMES))
 
 all: $(SPVS) fsr4_shaders_spv.h
