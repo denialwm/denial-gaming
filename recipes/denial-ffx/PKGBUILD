@@ -3,7 +3,7 @@
 # frame generation. Delegates to Phonewave's npud when running, and falls back
 # transparently to the game's original DLLs otherwise. Build: tools/pack denial-ffx
 pkgname=denial-ffx
-pkgver=0.1
+pkgver=0.1.r$(git -C "$startdir/../.." rev-list --count HEAD -- upscaler recipes/denial-ffx)
 pkgrel=1
 pkgdesc="FidelityFX NPU upscaling and frame generation bridge for Wine and Proton"
 url="https://github.com/denialwm/denial-gaming"
